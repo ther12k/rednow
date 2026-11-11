@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Build artifacts
+dist/
+target/
+src-tauri/target/
+
+# Rednow internal runtime
+.rednow/
+
+# OS and Editor files
+.DS_Store
+Thumbs.db
+*.log
