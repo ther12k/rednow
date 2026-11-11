@@ -69,6 +69,7 @@ pub fn run() {
             terminal::list_pty_sessions,
             // Agent commands
             agent::detect_agent_providers,
+            agent::list_agent_models,
             agent::agent_run_prompt,
             agent::agent_cancel,
             agent::agent_respond_approval,

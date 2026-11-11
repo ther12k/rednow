@@ -99,6 +99,57 @@ pub fn detect_agent_providers() -> Vec<AgentProviderInfo> {
     providers
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AgentModelInfo {
+    pub provider: String,
+    pub id: String,
+    pub label: String,
+    pub is_default: bool,
+}
+
+/// Wonder parity: `wonderDesktop.readClaudeModels` — models the claude CLI
+/// can use. Configured ones from ~/.claude/settings.json come first (the
+/// settings default wins), then the known Z.ai GLM catalog.
+#[tauri::command]
+pub fn list_agent_models() -> Vec<AgentModelInfo> {
+    let mut models = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    let settings = dirs::home_dir()
+        .map(|h| h.join(".claude").join("settings.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+    if let Some(env) = settings.as_ref().and_then(|s| s.get("env")) {
+        for key in ["ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"] {
+            if let Some(id) = env.get(key).and_then(|v| v.as_str()) {
+                if !id.is_empty() && !seen.iter().any(|s| s == id) {
+                    seen.push(id.to_string());
+                    models.push(AgentModelInfo {
+                        is_default: models.is_empty(),
+                        provider: "Claude Code".to_string(),
+                        label: format!("{} (configured)", id),
+                        id: id.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    for id in ["glm-4.6", "glm-4.5-air"] {
+        if !seen.iter().any(|s| s == id) {
+            models.push(AgentModelInfo {
+                is_default: models.is_empty(),
+                provider: "Claude Code".to_string(),
+                label: id.to_string(),
+                id: id.to_string(),
+            });
+        }
+    }
+
+    models
+}
+
 #[tauri::command]
 pub fn agent_respond_approval(
     app: AppHandle,
@@ -155,6 +206,7 @@ pub fn agent_run_prompt(
     workspace: String,
     prompt: String,
     provider: String,
+    model: Option<String>,
 ) -> Result<(), String> {
     state.cancel_flag.store(false, Ordering::SeqCst);
     let cancel_flag = state.cancel_flag.clone();
@@ -206,6 +258,7 @@ pub fn agent_run_prompt(
                 &workspace,
                 &prompt,
                 saved_session,
+                model,
                 &emit_chunk,
                 emit_plan,
                 &cancel_flag,
@@ -248,6 +301,7 @@ fn run_claude_streaming<F, G>(
     workspace: &str,
     prompt: &str,
     saved_session: Option<String>,
+    model: Option<String>,
     emit_chunk: F,
     emit_plan: G,
     cancel_flag: &Arc<AtomicBool>,
@@ -274,6 +328,12 @@ fn run_claude_streaming<F, G>(
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+
+    // Wonder parity: setAgentModel — override the configured model for this run.
+    if let Some(m) = model.as_deref().filter(|m| !m.is_empty()) {
+        cmd.arg("--model").arg(m);
+        emit_chunk(&format!("[model: {}]\n", m), false);
+    }
 
     if let Some(sid) = &saved_session {
         cmd.args(["--resume", sid]);

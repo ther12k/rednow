@@ -11,6 +11,7 @@ import type {
   DevServerLogEvent,
   DevServerStatusEvent,
   AgentProviderInfo,
+  AgentModelInfo,
   AgentApprovalRequest,
   CraftInfo,
   CraftLogEvent,
@@ -124,14 +125,18 @@ export const api = {
   detectProviders: (): Promise<AgentProviderInfo[]> =>
     invoke('detect_agent_providers'),
 
+  listAgentModels: (): Promise<AgentModelInfo[]> =>
+    invoke('list_agent_models'),
+
   runAgentPrompt: (
     runId: string,
     conversationId: string,
     workspace: string,
     prompt: string,
-    provider: string
+    provider: string,
+    model?: string
   ): Promise<void> =>
-    invoke('agent_run_prompt', { runId, conversationId, workspace, prompt, provider }),
+    invoke('agent_run_prompt', { runId, conversationId, workspace, prompt, provider, model }),
 
   cancelAgent: (): Promise<void> =>
     invoke('agent_cancel'),

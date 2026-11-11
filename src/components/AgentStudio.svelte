@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { api } from '../lib/api';
-  import type { AgentMessage, AgentProviderInfo, AgentApprovalRequest, DbConversation } from '../lib/types';
+  import type { AgentMessage, AgentProviderInfo, AgentModelInfo, AgentApprovalRequest, DbConversation } from '../lib/types';
 
   let {
     workspacePath = '',
@@ -20,6 +20,10 @@
 
   let providers = $state<AgentProviderInfo[]>([]);
   let selectedProvider = $state<string>('Rednow Assistant');
+  let models = $state<AgentModelInfo[]>([]);
+  let selectedModel = $state<string>('');
+
+  const providerModels = $derived(models.filter((m) => m.provider === selectedProvider));
 
   let conversations = $state<DbConversation[]>([]);
   let activeConversationId = $state<string | null>(null);
@@ -122,6 +126,15 @@
       console.error('Failed to detect providers:', e);
     }
 
+    // Model catalog (Wonder parity: readClaudeModels/setAgentModel)
+    try {
+      models = await api.listAgentModels();
+      const saved = await api.getSetting('agent.model');
+      if (saved) selectedModel = saved;
+    } catch {
+      /* model picker stays hidden */
+    }
+
     await loadConversations();
 
     // Subscribe to agent streaming events
@@ -173,6 +186,13 @@
     }
   });
 
+  // Keep the model selection valid for the active provider (default wins)
+  $effect(() => {
+    if (providerModels.length > 0 && !providerModels.some((m) => m.id === selectedModel)) {
+      selectedModel = (providerModels.find((m) => m.is_default) || providerModels[0]).id;
+    }
+  });
+
   function scrollToBottom() {
     setTimeout(() => {
       if (chatScrollElement) {
@@ -221,7 +241,14 @@
     scrollToBottom();
 
     try {
-      await api.runAgentPrompt(runId, activeConversationId || '', workspacePath, text, selectedProvider);
+      await api.runAgentPrompt(
+        runId,
+        activeConversationId || '',
+        workspacePath,
+        text,
+        selectedProvider,
+        selectedModel || undefined
+      );
     } catch (e) {
       const lastMsg = messages[messages.length - 1];
       if (lastMsg) {
@@ -304,6 +331,20 @@
           </option>
         {/each}
       </select>
+
+      {#if providerModels.length > 0}
+        <select
+          class="provider-select model-select"
+          bind:value={selectedModel}
+          disabled={isRunning}
+          onchange={() => api.setSetting('agent.model', selectedModel).catch(() => {})}
+          title="Model for Claude Code runs"
+        >
+          {#each providerModels as m}
+            <option value={m.id}>{m.label}</option>
+          {/each}
+        </select>
+      {/if}
     </div>
   </div>
 
@@ -476,6 +517,13 @@
     border-radius: 4px;
     font-size: 11.5px;
     cursor: pointer;
+  }
+
+  .model-select {
+    flex: 0 0 auto;
+    max-width: 130px;
+    font-family: var(--font-mono);
+    font-size: 11px;
   }
 
   .messages-container {

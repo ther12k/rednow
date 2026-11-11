@@ -69,6 +69,13 @@ export interface AgentProviderInfo {
   version: string | null;
 }
 
+export interface AgentModelInfo {
+  provider: string;
+  id: string;
+  label: string;
+  is_default: boolean;
+}
+
 export interface AgentApprovalRequest {
   run_id: string;
   request_id: string;
