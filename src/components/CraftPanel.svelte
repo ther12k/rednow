@@ -15,6 +15,14 @@
   let isChecking = $state(false);
 
   let targetUrl = $state('');
+
+  // Preset study targets (Wonder reverse-engineering)
+  const WONDER_TARGETS = [
+    { label: 'wonder.design', value: 'https://wonder.design/' },
+    { label: 'app.wonder.so', value: 'https://app.wonder.so/' },
+    { label: 'Wonder installer', value: '/home/rizky/Downloads/Wonder Setup 0.2.237 - x64.exe' },
+    { label: 'app.asar', value: '/tmp/re/wonder/extracted/resources/app.asar' },
+  ];
   let rebuildRequest = $state('Recreate this website');
   let customTool = $state('core_target_triage');
   let customArgs = $state('');
@@ -150,6 +158,16 @@
         bind:value={targetUrl}
         placeholder="https://example.com"
       />
+      <div class="preset-row">
+        <span class="preset-label">Wonder presets:</span>
+        {#each WONDER_TARGETS as t}
+          <button
+            class="preset-chip"
+            class:active={targetUrl === t.value}
+            onclick={() => (targetUrl = t.value)}
+          >{t.label}</button>
+        {/each}
+      </div>
     </div>
 
     <!-- Quick actions -->
@@ -294,6 +312,33 @@
   .target-row input {
     padding: 4px 8px;
     font-size: 12px;
+  }
+
+  .preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .preset-label {
+    font-size: 10px;
+    color: var(--text-faint);
+  }
+
+  .preset-chip {
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 10px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .preset-chip.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-faint);
   }
 
   .quick-grid {
