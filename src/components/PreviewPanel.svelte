@@ -1,0 +1,272 @@
+<script lang="ts">
+  import { onMount, onDestroy, untrack } from 'svelte';
+  import { api } from '../lib/api';
+  import type { DevServerConfig } from '../lib/types';
+
+  let {
+    workspacePath = '',
+    initialUrl = '',
+  }: {
+    workspacePath: string;
+    initialUrl?: string;
+  } = $props();
+
+  let configs = $state<DevServerConfig[]>([]);
+  let runningIds = $state<Set<string>>(new Set());
+  // Navigation state starts empty; the initialUrl effect below drives the first load
+  let urlInput = $state('');
+  let currentUrl = $state('');
+  let iframeKey = $state(0);
+  let viewport = $state<'full' | 1440 | 390>('full');
+
+  // Navigation stack we control (cross-origin iframes hide their own history)
+  let history = $state<string[]>([]);
+  let historyIndex = $state(-1);
+
+  let unlistenStatus: (() => void) | null = null;
+
+  function navigate(url: string, pushHistory = true) {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    const normalized = /^https?:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+    if (pushHistory) {
+      history = [...history.slice(0, historyIndex + 1), normalized];
+      historyIndex = history.length - 1;
+    }
+    currentUrl = normalized;
+    urlInput = normalized;
+    iframeKey++;
+  }
+
+  function goBack() {
+    if (historyIndex > 0) {
+      historyIndex--;
+      navigate(history[historyIndex], false);
+    }
+  }
+
+  function goForward() {
+    if (historyIndex < history.length - 1) {
+      historyIndex++;
+      navigate(history[historyIndex], false);
+    }
+  }
+
+  function reload() {
+    iframeKey++;
+  }
+
+  function onServerSelect(label: string) {
+    const cfg = configs.find((c) => c.label === label);
+    if (cfg) navigate(`http://localhost:${cfg.port}`);
+  }
+
+  onMount(async () => {
+    try {
+      configs = await api.detectDevServers(workspacePath);
+    } catch {
+      /* no configs */
+    }
+
+    unlistenStatus = await api.onDevServerStatus((payload) => {
+      const next = new Set(runningIds);
+      if (payload.running) next.add(payload.id);
+      else next.delete(payload.id);
+      runningIds = next;
+    });
+  });
+
+  onDestroy(() => {
+    if (unlistenStatus) unlistenStatus();
+  });
+
+  // Follow external navigation requests (e.g. the Servers tab Preview button)
+  $effect(() => {
+    if (initialUrl) {
+      untrack(() => navigate(initialUrl));
+    }
+  });
+</script>
+
+<div class="preview-panel">
+  <div class="preview-toolbar">
+    <div class="nav-buttons">
+      <button onclick={goBack} disabled={historyIndex <= 0} title="Back">←</button>
+      <button onclick={goForward} disabled={historyIndex >= history.length - 1} title="Forward">→</button>
+      <button onclick={reload} disabled={!currentUrl} title="Reload">⟳</button>
+    </div>
+
+    {#if configs.length > 0}
+      <select
+        class="server-select"
+        onchange={(e) => onServerSelect(e.currentTarget.value)}
+        title="Running servers first — pick to preview"
+      >
+        <option value="">Server…</option>
+        {#each [...configs].sort((a, b) => Number(runningIds.has(b.label)) - Number(runningIds.has(a.label))) as cfg}
+          <option value={cfg.label}>
+            {runningIds.has(cfg.label) ? '● ' : ''}{cfg.label}
+          </option>
+        {/each}
+      </select>
+    {/if}
+
+    <input
+      class="url-input"
+      type="text"
+      bind:value={urlInput}
+      placeholder="http://localhost:5173"
+      onkeydown={(e) => e.key === 'Enter' && navigate(urlInput)}
+    />
+
+    <div class="viewport-presets">
+      {#each [['full', '🖥'], [1440, '1440'], [390, '📱']] as [mode, label]}
+        <button
+          class:preset-active={viewport === mode}
+          onclick={() => (viewport = mode as typeof viewport)}
+          title={mode === 'full' ? 'Full width' : `${mode}px viewport`}
+        >{label}</button>
+      {/each}
+    </div>
+
+    <button
+      class="btn-external"
+      onclick={() => currentUrl && api.openExternalUrl(currentUrl).catch(console.error)}
+      disabled={!currentUrl}
+      title="Open in system browser"
+    >↗</button>
+  </div>
+
+  <div class="preview-viewport" data-mode={viewport}>
+    {#if currentUrl}
+      {#key iframeKey}
+        <iframe src={currentUrl} title="App preview"></iframe>
+      {/key}
+    {:else}
+      <div class="preview-empty">
+        <div class="empty-icon">🌐</div>
+        <p>Start a dev server in the <strong>Servers</strong> tab<br />or enter a URL above.</p>
+      </div>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .preview-panel {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background: var(--bg-app);
+  }
+
+  .preview-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .nav-buttons {
+    display: flex;
+    gap: 2px;
+  }
+
+  .nav-buttons button,
+  .viewport-presets button,
+  .btn-external {
+    padding: 3px 7px;
+    font-size: 12px;
+    border-radius: 4px;
+    color: var(--text-muted);
+    transition: background 0.15s, color 0.15s;
+  }
+
+  .nav-buttons button:hover:not(:disabled),
+  .viewport-presets button:hover,
+  .btn-external:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-main);
+  }
+
+  .nav-buttons button:disabled,
+  .btn-external:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .server-select {
+    max-width: 150px;
+    font-size: 11px;
+    padding: 3px 4px;
+    background: var(--bg-panel);
+    color: var(--text-main);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+  }
+
+  .url-input {
+    flex: 1;
+    min-width: 80px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-family: var(--font-mono);
+  }
+
+  .viewport-presets {
+    display: flex;
+    gap: 2px;
+  }
+
+  .viewport-presets .preset-active {
+    background: var(--accent-faint);
+    color: var(--accent);
+  }
+
+  .preview-viewport {
+    flex: 1;
+    overflow: auto;
+    display: flex;
+    justify-content: center;
+    background: var(--bg-app);
+  }
+
+  .preview-viewport[data-mode='full'] iframe {
+    width: 100%;
+  }
+
+  .preview-viewport[data-mode='1440'] iframe {
+    width: 1440px;
+    max-width: 100%;
+  }
+
+  .preview-viewport[data-mode='390'] iframe {
+    width: 390px;
+    border-left: 1px solid var(--border-strong);
+    border-right: 1px solid var(--border-strong);
+  }
+
+  iframe {
+    height: 100%;
+    border: none;
+    background: white;
+    flex-shrink: 0;
+  }
+
+  .preview-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--text-faint);
+    font-size: 12.5px;
+    text-align: center;
+  }
+
+  .empty-icon {
+    font-size: 30px;
+    opacity: 0.5;
+  }
+</style>

@@ -1,6 +1,6 @@
 :root {
   /* Palette measured from wonder.design via craft-anything clean-room capture
-     (docs/re-wonder/capture-*/capture.json: backgrounds/text_colors by usage count).
+     (docs/re-wonder/capture <ts> dirs, capture.json: backgrounds/text_colors by usage count).
      Neutral gray ramp, white text at descending alpha; accent kept indigo. */
   --bg-app: #0d0d0d;
   --bg-surface: #141414;

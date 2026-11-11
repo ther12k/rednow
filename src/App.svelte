@@ -11,6 +11,7 @@
   import DevServerPanel from './components/DevServerPanel.svelte';
   import FigmaPanel from './components/FigmaPanel.svelte';
   import CraftPanel from './components/CraftPanel.svelte';
+  import PreviewPanel from './components/PreviewPanel.svelte';
 
   // Workspace State
   let workspacePath = $state('/home/rizky/Workspace/Learning/rednow');
@@ -32,6 +33,8 @@
   let showSidebar = $state(true);
   let showTerminal = $state(true);
   let showAgentStudio = $state(true);
+  let showPreview = $state(false);
+  let previewUrl = $state('');
 
   // New File/Folder state
   let showNewEntryInput = $state<'file' | 'dir' | null>(null);
@@ -191,6 +194,15 @@
 
       <button
         class="tool-btn"
+        class:active={showPreview}
+        onclick={() => (showPreview = !showPreview)}
+        title="Toggle App Preview"
+      >
+        🌐 Preview
+      </button>
+
+      <button
+        class="tool-btn"
         class:active={showAgentStudio}
         onclick={() => (showAgentStudio = !showAgentStudio)}
         title="Toggle Agent Studio"
@@ -312,6 +324,10 @@
           {:else if activeTab === 'servers'}
             <DevServerPanel
               {workspacePath}
+              onPreviewUrl={(url) => {
+                previewUrl = url;
+                showPreview = true;
+              }}
             />
           {:else if activeTab === 'figma'}
             <FigmaPanel
@@ -354,28 +370,36 @@
         {/each}
       </div>
 
-      <!-- Editor Canvas Area -->
+      <!-- Editor Canvas Area + Preview split -->
       <div class="editor-area">
-        {#if currentTab}
-          {#key currentTab.path}
-            <Editor
-              content={currentTab.content}
-              filePath={currentTab.path}
-              onSave={saveActiveFile}
-              onChange={handleEditorChange}
-            />
-          {/key}
-        {:else}
-          <div class="empty-editor">
-            <div class="empty-box">
-              <div class="empty-icon">⚡</div>
-              <h2>Rednow Studio</h2>
-              <p>Select a file from the explorer, prompt an agent, or spin up a dev server.</p>
-              <div class="shortcuts">
-                <span><kbd>Ctrl+S</kbd> Save File</span>
-                <span><kbd>Enter</kbd> Send Agent Prompt</span>
+        <div class="editor-pane">
+          {#if currentTab}
+            {#key currentTab.path}
+              <Editor
+                content={currentTab.content}
+                filePath={currentTab.path}
+                onSave={saveActiveFile}
+                onChange={handleEditorChange}
+              />
+            {/key}
+          {:else}
+            <div class="empty-editor">
+              <div class="empty-box">
+                <div class="empty-icon">⚡</div>
+                <h2>Rednow Studio</h2>
+                <p>Select a file from the explorer, prompt an agent, or spin up a dev server.</p>
+                <div class="shortcuts">
+                  <span><kbd>Ctrl+S</kbd> Save File</span>
+                  <span><kbd>Enter</kbd> Send Agent Prompt</span>
+                </div>
               </div>
             </div>
+          {/if}
+        </div>
+
+        {#if showPreview}
+          <div class="preview-pane">
+            <PreviewPanel {workspacePath} initialUrl={previewUrl} />
           </div>
         {/if}
       </div>
@@ -663,6 +687,21 @@
   .editor-area {
     flex: 1;
     position: relative;
+    overflow: hidden;
+    display: flex;
+  }
+
+  .editor-pane {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .preview-pane {
+    width: 45%;
+    min-width: 320px;
+    border-left: 1px solid var(--border-subtle);
     overflow: hidden;
   }
 

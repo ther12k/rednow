@@ -5,8 +5,10 @@
 
   let {
     workspacePath = '',
+    onPreviewUrl,
   }: {
     workspacePath: string;
+    onPreviewUrl?: (url: string) => void;
   } = $props();
 
   let configs = $state<DevServerConfig[]>([]);
@@ -92,9 +94,13 @@
 
   function openPreview(port: number) {
     const url = `http://localhost:${port}`;
-    api.openExternalUrl(url).catch((err) => {
-      console.error('Failed to open external preview:', err);
-    });
+    if (onPreviewUrl) {
+      onPreviewUrl(url);
+    } else {
+      api.openExternalUrl(url).catch((err) => {
+        console.error('Failed to open external preview:', err);
+      });
+    }
   }
 </script>
 
