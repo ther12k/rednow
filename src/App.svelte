@@ -9,11 +9,13 @@
   import GitStatusPanel from './components/GitStatusPanel.svelte';
   import WorktreePanel from './components/WorktreePanel.svelte';
   import DevServerPanel from './components/DevServerPanel.svelte';
+  import FigmaPanel from './components/FigmaPanel.svelte';
 
   // Workspace State
   let workspacePath = $state('/home/rizky/Workspace/Learning/rednow');
   let fileTree = $state<FileEntry[]>([]);
-  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers'>('files');
+  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma'>('files');
+  let agentPrompt = $state('');
 
   // Editor State
   interface OpenTab {
@@ -241,6 +243,14 @@
           >
             Servers
           </button>
+          <button
+            class="tab-btn"
+            class:active={activeTab === 'figma'}
+            onclick={() => (activeTab = 'figma')}
+            title="Figma Studio & Token Extraction"
+          >
+            Figma
+          </button>
         </div>
 
         <div class="sidebar-content">
@@ -293,6 +303,13 @@
           {:else if activeTab === 'servers'}
             <DevServerPanel
               {workspacePath}
+            />
+          {:else if activeTab === 'figma'}
+            <FigmaPanel
+              onSendPrompt={(p) => {
+                agentPrompt = p;
+                showAgentStudio = true;
+              }}
             />
           {/if}
         </div>
@@ -363,7 +380,7 @@
     <!-- Right Sidebar: Agent Studio -->
     {#if showAgentStudio}
       <aside class="agent-panel">
-        <AgentStudio {workspacePath} />
+        <AgentStudio {workspacePath} externalPrompt={agentPrompt} />
       </aside>
     {/if}
   </div>

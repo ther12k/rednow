@@ -5,9 +5,18 @@
 
   let {
     workspacePath = '',
+    externalPrompt = '',
   }: {
     workspacePath: string;
+    externalPrompt?: string;
   } = $props();
+
+  $effect(() => {
+    if (externalPrompt) {
+      inputPrompt = externalPrompt;
+      scrollToBottom();
+    }
+  });
 
   let providers = $state<AgentProviderInfo[]>([]);
   let selectedProvider = $state<string>('Rednow Assistant');
