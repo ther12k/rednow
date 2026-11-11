@@ -718,7 +718,7 @@
     border-top: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    background: #0c0e12;
+    background: var(--bg-app);
   }
 
   .terminal-bar {

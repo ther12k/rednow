@@ -114,7 +114,7 @@
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #0f1217;
+    background: var(--bg-surface);
   }
 
   :global(.cm-editor) {
@@ -129,7 +129,7 @@
   }
 
   :global(.cm-gutters) {
-    background-color: #12151b !important;
+    background-color: var(--bg-panel) !important;
     color: var(--text-faint) !important;
     border-right: 1px solid var(--border-subtle) !important;
   }

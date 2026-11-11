@@ -18,19 +18,41 @@ pub fn craft_cli_path() -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Write a temporary MCP config exposing craft-anything's tools to Claude Code,
-/// per https://github.com/storytold/craft-anything docs/claude-code.md.
+/// Write the MCP config exposing craft-anything's tools to Claude Code runs,
+/// verified against craft-anything v0.4.0 (see docs/re-wonder/FINDINGS.md):
+/// - the MCP server is project-scoped and needs a `craft.json` manifest
+/// - run-code tools (web_site_open...) need `--allow-run` consent headlessly
+/// - `--all-tools` lists every toolset, not just Essentials
 pub fn craft_mcp_config(workspace: &str) -> Option<String> {
     let cli = craft_cli_path()?;
-    let dir = PathBuf::from(workspace).join(".rednow");
-    fs::create_dir_all(&dir).ok()?;
-    let path = dir.join("mcp.json");
+    let rednow_dir = PathBuf::from(workspace).join(".rednow");
+    let project_dir = rednow_dir.join("craft-project");
+    fs::create_dir_all(&project_dir).ok()?;
+    let path = rednow_dir.join("mcp.json");
+
+    // Bootstrap the manifest craft-anything requires (schema: name/request/target/created_ms/updated_ms).
+    let manifest = project_dir.join("craft.json");
+    if !manifest.exists() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let bootstrap = serde_json::json!({
+            "name": "rednow-agent-session",
+            "request": "Rednow agent session",
+            "target": { "kind": "workspace", "path": workspace },
+            "created_ms": now,
+            "updated_ms": now,
+            "status": "new",
+        });
+        fs::write(&manifest, bootstrap.to_string()).ok()?;
+    }
 
     let config = serde_json::json!({
         "mcpServers": {
             "craft-anything": {
                 "command": cli,
-                "args": ["mcp", "--project", workspace]
+                "args": ["mcp", "--all-tools", "--project", project_dir.to_string_lossy(), "--allow-run"]
             }
         }
     });

@@ -1,16 +1,22 @@
 :root {
-  --bg-app: #0c0e12;
-  --bg-surface: #12151b;
-  --bg-panel: #171b22;
-  --bg-hover: #1f242d;
-  --bg-active: #272d38;
+  /* Palette measured from wonder.design via craft-anything clean-room capture
+     (docs/re-wonder/capture-*/capture.json: backgrounds/text_colors by usage count).
+     Neutral gray ramp, white text at descending alpha; accent kept indigo. */
+  --bg-app: #0d0d0d;
+  --bg-surface: #141414;
+  --bg-panel: #1c1c1c;
+  --bg-hover: #202020;
+  --bg-active: #292929;
+  --bg-raised: #363636;
 
-  --border-subtle: #20242c;
-  --border-strong: #2c323d;
+  --border-subtle: #202020;
+  --border-strong: #292929;
 
-  --text-main: #f0f2f5;
-  --text-muted: #8b949e;
-  --text-faint: #545d68;
+  --text-main: #ffffff;
+  --text-secondary: #ffffffb3;
+  --text-muted: #ffffff73;
+  --text-dim: #9b9b9b;
+  --text-faint: #909090;
 
   --accent: #6366f1;
   --accent-hover: #4f46e5;
@@ -20,6 +26,17 @@
   --amber: #f59e0b;
   --red: #ef4444;
   --blue: #3b82f6;
+
+  /* Radii measured from wonder.design: pills (9999px) dominate, then 8/4/6/12 */
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* Signature shadow: hairline white ring + soft black lift (their most-used) */
+  --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-raised:
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 1px 1px -0.5px rgba(0, 0, 0, 0.35);
 
   --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', 'Fira Code', monospace;

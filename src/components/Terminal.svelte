@@ -20,11 +20,11 @@
   onMount(async () => {
     term = new Terminal({
       theme: {
-        background: '#0c0e12',
+        background: '#0d0d0d',
         foreground: '#e6edf3',
         cursor: '#6366f1',
         selectionBackground: 'rgba(99, 102, 241, 0.3)',
-        black: '#171b22',
+        black: '#1c1c1c',
         red: '#ff7b72',
         green: '#3fb950',
         yellow: '#d29922',
@@ -94,7 +94,7 @@
   .terminal-container {
     width: 100%;
     height: 100%;
-    background: #0c0e12;
+    background: var(--bg-app);
     padding: 6px;
     box-sizing: border-box;
     overflow: hidden;
