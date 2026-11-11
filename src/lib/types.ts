@@ -129,6 +129,15 @@ export interface CraftStatusEvent {
   tool: string;
 }
 
+// Command palette (Wonder: setCommandSurface / onCommandSurface)
+export interface PaletteCommand {
+  id: string;
+  label: string;
+  hint?: string;
+  keywords?: string;
+  action: () => void;
+}
+
 // Agent plan tracking (Study -> Build -> Check -> Ready)
 export interface AgentPlanStep {
   id: string;

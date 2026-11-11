@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from './lib/api';
-  import type { FileEntry } from './lib/types';
+  import type { FileEntry, PaletteCommand } from './lib/types';
+  import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
   import Editor from './components/Editor.svelte';
   import Terminal from './components/Terminal.svelte';
@@ -35,6 +36,7 @@
   let showAgentStudio = $state(true);
   let showPreview = $state(false);
   let previewUrl = $state('');
+  let paletteOpen = $state(false);
 
   // New File/Folder state
   let showNewEntryInput = $state<'file' | 'dir' | null>(null);
@@ -149,7 +151,42 @@
   }
 
   const currentTab = $derived(openTabs.find((t) => t.path === activeFilePath));
+
+  function goToTab(tab: 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft') {
+    activeTab = tab;
+    showSidebar = true;
+  }
+
+  const paletteCommands: PaletteCommand[] = [
+    { id: 'toggle-explorer', label: 'Toggle Explorer Sidebar', hint: 'View', action: () => (showSidebar = !showSidebar) },
+    { id: 'toggle-terminal', label: 'Toggle Terminal', hint: 'View', action: () => (showTerminal = !showTerminal) },
+    { id: 'toggle-agent', label: 'Toggle Agent Studio', hint: 'View', action: () => (showAgentStudio = !showAgentStudio) },
+    { id: 'toggle-preview', label: 'Toggle App Preview', hint: 'View', keywords: 'browser iframe', action: () => (showPreview = !showPreview) },
+    { id: 'tab-files', label: 'Go to Files', hint: 'Sidebar', keywords: 'explorer', action: () => goToTab('files') },
+    { id: 'tab-git', label: 'Go to Git Status', hint: 'Sidebar', keywords: 'branches commits changes', action: () => goToTab('git') },
+    { id: 'tab-worktrees', label: 'Go to Worktrees', hint: 'Sidebar', keywords: 'isolate task branch', action: () => goToTab('worktrees') },
+    { id: 'tab-servers', label: 'Go to Dev Servers', hint: 'Sidebar', keywords: 'preview run', action: () => goToTab('servers') },
+    { id: 'tab-figma', label: 'Go to Figma', hint: 'Sidebar', action: () => goToTab('figma') },
+    { id: 'tab-craft', label: 'Go to RE Engine', hint: 'Sidebar', keywords: 'craft reverse engineer', action: () => goToTab('craft') },
+    { id: 'save-file', label: 'Save Active File', hint: 'Ctrl+S', action: saveActiveFile },
+    { id: 'refresh-workspace', label: 'Refresh Workspace', action: () => loadWorkspace(workspacePath) },
+    {
+      id: 'reveal-workspace',
+      label: 'Reveal Workspace in File Manager',
+      hint: 'System',
+      action: () => api.revealInFileManager(workspacePath).catch(console.error),
+    },
+  ];
+
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      paletteOpen = !paletteOpen;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleGlobalKeydown} />
 
 <div class="app-layout">
   <!-- Top Navigation Header -->
@@ -432,6 +469,9 @@
       {toastMessage}
     </div>
   {/if}
+
+  <!-- Command Palette (Ctrl+K) -->
+  <CommandPalette open={paletteOpen} commands={paletteCommands} onclose={() => (paletteOpen = false)} />
 </div>
 
 <style>
