@@ -74,6 +74,21 @@ pub fn init_db() -> Result<DbState, String> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS agent_sessions (
+            conversation_id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS approval_policies (
+            workspace TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (workspace, kind)
+        );
         ",
     )
     .map_err(|e| format!("Failed to initialize database tables: {}", e))?;
@@ -293,6 +308,166 @@ pub fn db_record_workspace(state: tauri::State<DbState>, path: String) -> Result
     conn.execute(
         "INSERT OR REPLACE INTO recent_workspaces (path, last_opened) VALUES (?1, ?2)",
         params![path, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ---- Agent session persistence (for --resume continuity, per conversation) ----
+
+#[tauri::command]
+pub fn db_get_agent_session(
+    state: tauri::State<DbState>,
+    conversation_id: String,
+    provider: String,
+) -> Result<Option<String>, String> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(params![conversation_id, provider])
+        .map_err(|e| e.to_string())?;
+    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        Ok(Some(row.get::<_, String>(0).map_err(|e| e.to_string())?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn db_set_agent_session(
+    state: tauri::State<DbState>,
+    conversation_id: String,
+    provider: String,
+    session_id: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    let now = current_timestamp();
+    conn.execute(
+        "INSERT OR REPLACE INTO agent_sessions (conversation_id, provider, session_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![conversation_id, provider, session_id, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ---- Approval-kind policies (allow / refuse per workspace+kind, remembered) ----
+
+#[tauri::command]
+pub fn db_get_approval_policy(
+    state: tauri::State<DbState>,
+    workspace: String,
+    kind: String,
+) -> Result<Option<String>, String> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT decision FROM approval_policies WHERE workspace = ?1 AND kind = ?2")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(params![workspace, kind])
+        .map_err(|e| e.to_string())?;
+    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        Ok(Some(row.get::<_, String>(0).map_err(|e| e.to_string())?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn db_set_approval_policy(
+    state: tauri::State<DbState>,
+    workspace: String,
+    kind: String,
+    decision: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    let now = current_timestamp();
+    conn.execute(
+        "INSERT OR REPLACE INTO approval_policies (workspace, kind, decision, updated_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![workspace, kind, decision, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn db_list_approval_policies(
+    state: tauri::State<DbState>,
+    workspace: String,
+) -> Result<Vec<(String, String)>, String> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT kind, decision FROM approval_policies WHERE workspace = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![workspace], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut list = Vec::new();
+    for row in rows {
+        if let Ok(pair) = row {
+            list.push(pair);
+        }
+    }
+    Ok(list)
+}
+
+// ---- Inner helpers (callable from other modules without tauri::State wrapper) ----
+
+pub fn db_get_agent_session_inner(
+    db: &DbState,
+    conversation_id: String,
+    provider: String,
+) -> Result<Option<String>, String> {
+    let conn = db.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(params![conversation_id, provider])
+        .map_err(|e| e.to_string())?;
+    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        Ok(Some(row.get::<_, String>(0).map_err(|e| e.to_string())?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn db_get_approval_policy_inner(
+    db: &DbState,
+    workspace: String,
+    kind: String,
+) -> Result<Option<String>, String> {
+    let conn = db.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT decision FROM approval_policies WHERE workspace = ?1 AND kind = ?2")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(params![workspace, kind])
+        .map_err(|e| e.to_string())?;
+    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        Ok(Some(row.get::<_, String>(0).map_err(|e| e.to_string())?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn db_set_approval_policy_inner(
+    db: &DbState,
+    workspace: String,
+    kind: String,
+    decision: String,
+) -> Result<(), String> {
+    let conn = db.conn.lock().unwrap();
+    let now = current_timestamp();
+    conn.execute(
+        "INSERT OR REPLACE INTO approval_policies (workspace, kind, decision, updated_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![workspace, kind, decision, now],
     )
     .map_err(|e| e.to_string())?;
     Ok(())

@@ -10,6 +10,9 @@ import type {
   DevServerStatusEvent,
   AgentProviderInfo,
   AgentApprovalRequest,
+  CraftInfo,
+  CraftLogEvent,
+  CraftStatusEvent,
   DbConversation,
   DbMessage,
 } from './types';
@@ -102,23 +105,37 @@ export const api = {
 
   runAgentPrompt: (
     runId: string,
+    conversationId: string,
     workspace: string,
     prompt: string,
     provider: string
   ): Promise<void> =>
-    invoke('agent_run_prompt', { runId, workspace, prompt, provider }),
+    invoke('agent_run_prompt', { runId, conversationId, workspace, prompt, provider }),
 
   cancelAgent: (): Promise<void> =>
     invoke('agent_cancel'),
 
-  respondApproval: (requestId: string, allowed: boolean): Promise<void> =>
-    invoke('agent_respond_approval', { requestId, allowed }),
+  respondApproval: (
+    requestId: string,
+    allowed: boolean,
+    remember: boolean,
+    workspace: string,
+    kind: string
+  ): Promise<void> =>
+    invoke('agent_respond_approval', { requestId, allowed, remember, workspace, kind }),
 
   onAgentStream: (
     callback: (payload: { run_id: string; chunk: string; is_done: boolean }) => void
   ): Promise<UnlistenFn> =>
     listen('agent:stream', (event) =>
       callback(event.payload as { run_id: string; chunk: string; is_done: boolean })
+    ),
+
+  onAgentPlan: (
+    callback: (payload: { run_id: string; steps: { id: string; label: string; state: string }[] }) => void
+  ): Promise<UnlistenFn> =>
+    listen('agent:plan', (event) =>
+      callback(event.payload as { run_id: string; steps: { id: string; label: string; state: string }[] })
     ),
 
   onApprovalRequest: (
@@ -165,4 +182,27 @@ export const api = {
 
   recordWorkspace: (path: string): Promise<void> =>
     invoke('db_record_workspace', { path }),
+
+  // Craft Anything RE engine
+  detectCraftAnything: (): Promise<CraftInfo> =>
+    invoke('detect_craft_anything'),
+
+  craftToolRun: (id: string, workspace: string, tool: string, args: string[]): Promise<void> =>
+    invoke('craft_tool_run', { id, workspace, tool, args }),
+
+  craftToolStop: (id: string): Promise<void> =>
+    invoke('craft_tool_stop', { id }),
+
+  craftListCommands: (): Promise<string[]> =>
+    invoke('craft_list_commands'),
+
+  onCraftLog: (callback: (payload: CraftLogEvent) => void): Promise<UnlistenFn> =>
+    listen('craft:log', (event) => callback(event.payload as CraftLogEvent)),
+
+  onCraftStatus: (callback: (payload: CraftStatusEvent) => void): Promise<UnlistenFn> =>
+    listen('craft:status', (event) => callback(event.payload as CraftStatusEvent)),
+
+  // Approval policies
+  listApprovalPolicies: (workspace: string): Promise<[string, string][]> =>
+    invoke('db_list_approval_policies', { workspace }),
 };

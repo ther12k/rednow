@@ -10,11 +10,12 @@
   import WorktreePanel from './components/WorktreePanel.svelte';
   import DevServerPanel from './components/DevServerPanel.svelte';
   import FigmaPanel from './components/FigmaPanel.svelte';
+  import CraftPanel from './components/CraftPanel.svelte';
 
   // Workspace State
   let workspacePath = $state('/home/rizky/Workspace/Learning/rednow');
   let fileTree = $state<FileEntry[]>([]);
-  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma'>('files');
+  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft'>('files');
   let agentPrompt = $state('');
 
   // Editor State
@@ -251,6 +252,14 @@
           >
             Figma
           </button>
+          <button
+            class="tab-btn"
+            class:active={activeTab === 'craft'}
+            onclick={() => (activeTab = 'craft')}
+            title="Craft Anything RE Engine"
+          >
+            RE
+          </button>
         </div>
 
         <div class="sidebar-content">
@@ -306,6 +315,14 @@
             />
           {:else if activeTab === 'figma'}
             <FigmaPanel
+              onSendPrompt={(p) => {
+                agentPrompt = p;
+                showAgentStudio = true;
+              }}
+            />
+          {:else if activeTab === 'craft'}
+            <CraftPanel
+              {workspacePath}
               onSendPrompt={(p) => {
                 agentPrompt = p;
                 showAgentStudio = true;

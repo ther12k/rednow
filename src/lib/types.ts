@@ -88,3 +88,34 @@ export interface DbMessage {
   content: string;
   created_at: number;
 }
+
+// Craft Anything RE engine
+export interface CraftInfo {
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+}
+
+export interface CraftLogEvent {
+  id: string;
+  line: string;
+}
+
+export interface CraftStatusEvent {
+  id: string;
+  running: boolean;
+  exit_code: number | null;
+  tool: string;
+}
+
+// Agent plan tracking (Study -> Build -> Check -> Ready)
+export interface AgentPlanStep {
+  id: string;
+  label: string;
+  state: 'pending' | 'active' | 'done';
+}
+
+export interface AgentPlanEvent {
+  run_id: string;
+  steps: AgentPlanStep[];
+}

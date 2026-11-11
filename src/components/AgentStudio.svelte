@@ -30,9 +30,11 @@
   let currentRunId = $state<string | null>(null);
 
   let pendingApproval = $state<AgentApprovalRequest | null>(null);
+  let planSteps = $state<{ id: string; label: string; state: string }[]>([]);
 
   let unlistenStream: (() => void) | null = null;
   let unlistenApproval: (() => void) | null = null;
+  let unlistenPlan: (() => void) | null = null;
   let chatScrollElement: HTMLDivElement;
 
   async function loadConversations() {
@@ -148,11 +150,19 @@
         scrollToBottom();
       }
     });
+
+    // Subscribe to plan progress (Study -> Build -> Check -> Ready)
+    unlistenPlan = await api.onAgentPlan((payload) => {
+      if (payload.run_id === currentRunId) {
+        planSteps = payload.steps;
+      }
+    });
   });
 
   onDestroy(() => {
     if (unlistenStream) unlistenStream();
     if (unlistenApproval) unlistenApproval();
+    if (unlistenPlan) unlistenPlan();
   });
 
   $effect(() => {
@@ -182,6 +192,7 @@
     currentRunId = runId;
     isRunning = true;
     pendingApproval = null;
+    planSteps = [];
 
     const userMsgId = 'user-' + Date.now();
     const userMsg: AgentMessage = {
@@ -208,7 +219,7 @@
     scrollToBottom();
 
     try {
-      await api.runAgentPrompt(runId, workspacePath, text, selectedProvider);
+      await api.runAgentPrompt(runId, activeConversationId || '', workspacePath, text, selectedProvider);
     } catch (e) {
       const lastMsg = messages[messages.length - 1];
       if (lastMsg) {
@@ -238,12 +249,13 @@
     }
   }
 
-  async function respondToApproval(allowed: boolean) {
+  async function respondToApproval(allowed: boolean, remember: boolean) {
     if (!pendingApproval) return;
     const reqId = pendingApproval.request_id;
+    const kind = pendingApproval.kind;
     pendingApproval = null;
     try {
-      await api.respondApproval(reqId, allowed);
+      await api.respondApproval(reqId, allowed, remember, workspacePath, kind);
     } catch (e) {
       console.error('Failed to respond to approval:', e);
     }
@@ -321,21 +333,42 @@
       </div>
     {/each}
 
+    <!-- Plan Steps (Study -> Build -> Check -> Ready) -->
+    {#if planSteps.length > 0 && isRunning}
+      <div class="plan-card">
+        {#each planSteps as step, i}
+          <div class="plan-step {step.state}">
+            <span class="step-dot">
+              {#if step.state === 'done'}✓{:else if step.state === 'active'}<span class="dot-pulse">●</span>{:else}{i + 1}{/if}
+            </span>
+            <span class="step-label">{step.label}</span>
+          </div>
+          {#if i < planSteps.length - 1}
+            <div class="step-connector" class:done={step.state === 'done'}></div>
+          {/if}
+        {/each}
+      </div>
+    {/if}
+
     <!-- Interactive Approval Card -->
     {#if pendingApproval}
       <div class="approval-card">
         <div class="approval-header">
           <span class="shield-icon">🛡️</span>
           <span class="approval-title">Approval Required: {pendingApproval.tool_name}</span>
+          <span class="kind-badge">{pendingApproval.kind}</span>
         </div>
         <div class="approval-desc">{pendingApproval.description}</div>
         <div class="approval-details">{pendingApproval.details}</div>
         <div class="approval-buttons">
-          <button class="btn-deny" onclick={() => respondToApproval(false)}>
+          <button class="btn-deny" onclick={() => respondToApproval(false, false)}>
             ✕ Deny
           </button>
-          <button class="btn-allow" onclick={() => respondToApproval(true)}>
-            ✓ Allow Action
+          <button class="btn-allow" onclick={() => respondToApproval(true, false)}>
+            ✓ Allow Once
+          </button>
+          <button class="btn-always" onclick={() => respondToApproval(true, true)}>
+            ✓✓ Always ({pendingApproval.kind})
           </button>
         </div>
       </div>
@@ -576,6 +609,90 @@
   .btn-allow {
     padding: 5px 14px;
     background: var(--green);
+    color: white;
+    border-radius: 4px;
+    font-weight: 600;
+    font-size: 11.5px;
+  }
+
+  /* Plan Steps Card */
+  .plan-card {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 8px 10px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+  }
+
+  .plan-step {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+
+  .plan-step.active {
+    color: var(--text-main);
+    font-weight: 600;
+  }
+
+  .plan-step.done {
+    color: var(--green);
+  }
+
+  .step-dot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--bg-hover);
+    font-size: 9px;
+  }
+
+  .plan-step.done .step-dot {
+    background: var(--green);
+    color: white;
+  }
+
+  .plan-step.active .step-dot {
+    border: 1px solid var(--accent);
+  }
+
+  .dot-pulse {
+    color: var(--accent);
+    font-size: 8px;
+    animation: blink 1s infinite;
+  }
+
+  .step-connector {
+    width: 12px;
+    height: 1px;
+    background: var(--border-strong);
+  }
+
+  .step-connector.done {
+    background: var(--green);
+  }
+
+  .kind-badge {
+    font-size: 9px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: var(--amber);
+    color: #111;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+
+  .btn-always {
+    padding: 5px 12px;
+    background: var(--blue);
     color: white;
     border-radius: 4px;
     font-weight: 600;

@@ -1,4 +1,5 @@
 mod agent;
+mod craft;
 mod db;
 mod devserver;
 mod git;
@@ -7,6 +8,7 @@ mod workspace;
 mod worktree;
 
 use agent::AgentState;
+use craft::CraftState;
 use devserver::DevServerState;
 use terminal::TerminalState;
 
@@ -19,6 +21,9 @@ pub fn run() {
         .manage(TerminalState::default())
         .manage(AgentState::default())
         .manage(DevServerState::default())
+        .manage(CraftState {
+            procs: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        })
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -59,6 +64,11 @@ pub fn run() {
             agent::agent_run_prompt,
             agent::agent_cancel,
             agent::agent_respond_approval,
+            // Craft Anything RE engine commands
+            craft::detect_craft_anything,
+            craft::craft_tool_run,
+            craft::craft_tool_stop,
+            craft::craft_list_commands,
             // Database commands
             db::db_list_conversations,
             db::db_create_conversation,
@@ -69,6 +79,11 @@ pub fn run() {
             db::db_set_setting,
             db::db_get_recent_workspaces,
             db::db_record_workspace,
+            db::db_get_agent_session,
+            db::db_set_agent_session,
+            db::db_get_approval_policy,
+            db::db_set_approval_policy,
+            db::db_list_approval_policies,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
