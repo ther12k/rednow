@@ -1,0 +1,90 @@
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  children?: FileEntry[];
+}
+
+export interface GitFileChange {
+  path: string;
+  status: string;
+}
+
+export interface GitStatus {
+  branch: string;
+  is_clean: boolean;
+  changes: GitFileChange[];
+}
+
+export interface WorktreeInfo {
+  path: string;
+  head: string;
+  branch: string;
+  is_bare: boolean;
+  is_current: boolean;
+}
+
+export interface CreateWorktreeResult {
+  success: boolean;
+  worktree: WorktreeInfo;
+  copied_secrets: string[];
+}
+
+export interface DevServerConfig {
+  label: string;
+  command: string;
+  port: number;
+  framework: string;
+}
+
+export interface DevServerLogEvent {
+  id: string;
+  line: string;
+}
+
+export interface DevServerStatusEvent {
+  id: string;
+  running: boolean;
+  port: number;
+}
+
+export interface AgentProviderInfo {
+  name: string;
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+}
+
+export interface AgentApprovalRequest {
+  run_id: string;
+  request_id: string;
+  tool_name: string;
+  description: string;
+  details: string;
+}
+
+export interface AgentMessage {
+  id: string;
+  sender: 'user' | 'agent' | 'system';
+  content: string;
+  timestamp: Date;
+  isStreaming?: boolean;
+}
+
+export interface DbConversation {
+  id: string;
+  workspace: string;
+  title: string;
+  provider: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DbMessage {
+  id: string;
+  conversation_id: string;
+  sender: string;
+  content: string;
+  created_at: number;
+}

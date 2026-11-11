@@ -1,0 +1,299 @@
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct DbState {
+    pub conn: Mutex<Connection>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DbConversation {
+    pub id: String,
+    pub workspace: String,
+    pub title: String,
+    pub provider: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DbMessage {
+    pub id: String,
+    pub conversation_id: String,
+    pub sender: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+fn current_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub fn init_db() -> Result<DbState, String> {
+    let data_dir = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("rednow");
+
+    fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    let db_path = data_dir.join("rednow.db");
+
+    let conn = Connection::open(&db_path).map_err(|e| format!("Failed to open db: {}", e))?;
+
+    // Create tables
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            workspace TEXT NOT NULL,
+            title TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS recent_workspaces (
+            path TEXT PRIMARY KEY,
+            last_opened INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        ",
+    )
+    .map_err(|e| format!("Failed to initialize database tables: {}", e))?;
+
+    Ok(DbState {
+        conn: Mutex::new(conn),
+    })
+}
+
+#[tauri::command]
+pub fn db_list_conversations(
+    state: tauri::State<DbState>,
+    workspace: String,
+) -> Result<Vec<DbConversation>, String> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, workspace, title, provider, created_at, updated_at
+             FROM conversations
+             WHERE workspace = ?1
+             ORDER BY updated_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![workspace], |row| {
+            Ok(DbConversation {
+                id: row.get(0)?,
+                workspace: row.get(1)?,
+                title: row.get(2)?,
+                provider: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut list = Vec::new();
+    for row in rows {
+        if let Ok(conv) = row {
+            list.push(conv);
+        }
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn db_create_conversation(
+    state: tauri::State<DbState>,
+    id: String,
+    workspace: String,
+    title: String,
+    provider: String,
+) -> Result<DbConversation, String> {
+    let conn = state.conn.lock().unwrap();
+    let now = current_timestamp();
+
+    conn.execute(
+        "INSERT INTO conversations (id, workspace, title, provider, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![id, workspace, title, provider, now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(DbConversation {
+        id,
+        workspace,
+        title,
+        provider,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+#[tauri::command]
+pub fn db_get_messages(
+    state: tauri::State<DbState>,
+    conversation_id: String,
+) -> Result<Vec<DbMessage>, String> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, conversation_id, sender, content, created_at
+             FROM messages
+             WHERE conversation_id = ?1
+             ORDER BY created_at ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![conversation_id], |row| {
+            Ok(DbMessage {
+                id: row.get(0)?,
+                conversation_id: row.get(1)?,
+                sender: row.get(2)?,
+                content: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut list = Vec::new();
+    for row in rows {
+        if let Ok(msg) = row {
+            list.push(msg);
+        }
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn db_save_message(
+    state: tauri::State<DbState>,
+    id: String,
+    conversation_id: String,
+    sender: String,
+    content: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    let now = current_timestamp();
+
+    conn.execute(
+        "INSERT OR REPLACE INTO messages (id, conversation_id, sender, content, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, conversation_id, sender, content, now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Update conversation timestamp
+    let _ = conn.execute(
+        "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+        params![now, conversation_id],
+    );
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn db_delete_conversation(
+    state: tauri::State<DbState>,
+    conversation_id: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    conn.execute(
+        "DELETE FROM messages WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "DELETE FROM conversations WHERE id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn db_get_setting(
+    state: tauri::State<DbState>,
+    key: String,
+) -> Result<Option<String>, String> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT value FROM app_settings WHERE key = ?1")
+        .map_err(|e| e.to_string())?;
+
+    let mut rows = stmt.query(params![key]).map_err(|e| e.to_string())?;
+    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let val: String = row.get(0).map_err(|e| e.to_string())?;
+        Ok(Some(val))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn db_set_setting(
+    state: tauri::State<DbState>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn db_get_recent_workspaces(state: tauri::State<DbState>) -> Result<Vec<String>, String> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT path FROM recent_workspaces ORDER BY last_opened DESC LIMIT 10")
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+
+    let mut list = Vec::new();
+    for row in rows {
+        if let Ok(p) = row {
+            list.push(p);
+        }
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn db_record_workspace(state: tauri::State<DbState>, path: String) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    let now = current_timestamp();
+    conn.execute(
+        "INSERT OR REPLACE INTO recent_workspaces (path, last_opened) VALUES (?1, ?2)",
+        params![path, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
