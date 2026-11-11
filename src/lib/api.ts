@@ -75,6 +75,15 @@ export const api = {
   removeWorktree: (repoPath: string, worktreePath: string, force: boolean): Promise<void> =>
     invoke('remove_worktree', { repoPath, worktreePath, force }),
 
+  revertWorktreeChanges: (worktreePath: string, paths?: string[]): Promise<void> =>
+    invoke('revert_worktree_changes', { worktreePath, paths }),
+
+  renameWorktreeBranch: (worktreePath: string, newName: string): Promise<void> =>
+    invoke('rename_worktree_branch', { worktreePath, newName }),
+
+  syncWorktree: (worktreePath: string): Promise<string> =>
+    invoke('sync_worktree', { worktreePath }),
+
   // Dev Server & Live Preview
   detectDevServers: (workspacePath: string): Promise<DevServerConfig[]> =>
     invoke('detect_dev_servers', { workspacePath }),

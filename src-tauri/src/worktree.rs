@@ -199,3 +199,80 @@ pub fn remove_worktree(
 
     Ok(())
 }
+
+/// Wonder parity: `wonderDesktop.revertWorktreeChanges` — discard uncommitted
+/// changes in a worktree. Without paths: hard reset + clean (full revert);
+/// with paths: checkout + clean only those paths.
+#[tauri::command]
+pub fn revert_worktree_changes(
+    worktree_path: String,
+    paths: Option<Vec<String>>,
+) -> Result<(), String> {
+    let run = |args: &[&str]| -> Result<(), String> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&worktree_path)
+            .output()
+            .map_err(|e| format!("Failed to run git {}: {}", args[0], e))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).to_string());
+        }
+        Ok(())
+    };
+
+    match paths.as_deref() {
+        Some(ps) if !ps.is_empty() => {
+            let owned: Vec<String> = ps.to_vec();
+            let mut checkout = vec!["checkout".to_string(), "--".to_string()];
+            checkout.extend(owned.iter().cloned());
+            let refs: Vec<&str> = checkout.iter().map(|s| s.as_str()).collect();
+            run(&refs)?;
+            let mut clean = vec!["clean".to_string(), "-fd".to_string(), "--".to_string()];
+            clean.extend(owned.iter().cloned());
+            let refs: Vec<&str> = clean.iter().map(|s| s.as_str()).collect();
+            run(&refs)
+        }
+        _ => {
+            run(&["reset", "--hard", "HEAD"])?;
+            run(&["clean", "-fd"])
+        }
+    }
+}
+
+/// Wonder parity: `wonderDesktop.renameWorktreeBranch` — rename the branch
+/// checked out in this worktree.
+#[tauri::command]
+pub fn rename_worktree_branch(worktree_path: String, new_name: String) -> Result<(), String> {
+    let name = new_name.trim();
+    if name.is_empty() {
+        return Err("Branch name cannot be empty".to_string());
+    }
+
+    let output = Command::new("git")
+        .args(["branch", "-m", name])
+        .current_dir(&worktree_path)
+        .output()
+        .map_err(|e| format!("Failed to run git branch: {}", e))?;
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    Ok(())
+}
+
+/// Wonder parity: `wonderDesktop.syncWorktree` — fast-forward pull.
+#[tauri::command]
+pub fn sync_worktree(worktree_path: String) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(["pull", "--ff-only"])
+        .current_dir(&worktree_path)
+        .output()
+        .map_err(|e| format!("Failed to run git pull: {}", e))?;
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}

@@ -55,6 +55,9 @@ pub fn run() {
             worktree::list_secret_candidates,
             worktree::create_worktree,
             worktree::remove_worktree,
+            worktree::revert_worktree_changes,
+            worktree::rename_worktree_branch,
+            worktree::sync_worktree,
             // Dev Server & Preview commands
             devserver::detect_dev_servers,
             devserver::start_dev_server,

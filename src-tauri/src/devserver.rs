@@ -189,7 +189,6 @@ pub fn start_dev_server(
     let stderr = child.stderr.take();
 
     let server_id = id.clone();
-    let app_handle = app.clone();
     let logs = state.logs.clone();
     logs.lock().unwrap().insert(server_id.clone(), VecDeque::new());
 

@@ -68,6 +68,40 @@
       alert(`Failed to remove worktree: ${e}`);
     }
   }
+
+  async function handleSync(wtPath: string) {
+    statusMessage = 'Syncing (ff-only pull)...';
+    try {
+      const res = await api.syncWorktree(wtPath);
+      statusMessage = res || 'Already up to date';
+      await refresh();
+    } catch (e) {
+      statusMessage = `Sync failed: ${e}`;
+    }
+  }
+
+  async function handleRename(wt: WorktreeInfo) {
+    const name = prompt('Rename branch to:', wt.branch);
+    if (!name || name === wt.branch) return;
+    try {
+      await api.renameWorktreeBranch(wt.path, name);
+      statusMessage = `Branch renamed to ${name}`;
+      await refresh();
+    } catch (e) {
+      alert(`Rename failed: ${e}`);
+    }
+  }
+
+  async function handleRevert(wtPath: string) {
+    if (!confirm(`Discard ALL uncommitted changes in ${wtPath}? This cannot be undone.`)) return;
+    try {
+      await api.revertWorktreeChanges(wtPath);
+      statusMessage = 'Uncommitted changes discarded';
+      await refresh();
+    } catch (e) {
+      alert(`Revert failed: ${e}`);
+    }
+  }
 </script>
 
 <div class="worktree-panel">
@@ -141,6 +175,15 @@
         </div>
 
         <div class="wt-actions">
+          <button class="btn-icon" onclick={() => handleSync(wt.path)} title="Sync (ff-only pull)">
+            ⇅
+          </button>
+          <button class="btn-icon" onclick={() => handleRename(wt)} title="Rename branch">
+            ✏️
+          </button>
+          <button class="btn-icon" onclick={() => handleRevert(wt.path)} title="Discard uncommitted changes">
+            ↩
+          </button>
           {#if !wt.is_current}
             <button class="btn-switch" onclick={() => onSwitchWorkspace(wt.path)}>
               Switch
@@ -372,6 +415,17 @@
     color: var(--text-main);
     border-radius: 4px;
     font-size: 11px;
+  }
+
+  .btn-icon {
+    font-size: 12px;
+    padding: 2px 4px;
+    border-radius: 4px;
+    opacity: 0.6;
+  }
+  .btn-icon:hover {
+    opacity: 1;
+    background: var(--bg-hover);
   }
 
   .btn-remove {
