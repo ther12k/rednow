@@ -61,6 +61,96 @@ pub fn get_git_status(repo_path: String) -> Result<GitStatus, String> {
     })
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GitBranch {
+    pub name: String,
+    pub is_current: bool,
+}
+
+/// Wonder parity: `wonderDesktop.getRepoLocalBranches`.
+#[tauri::command]
+pub fn git_list_branches(repo_path: String) -> Result<Vec<GitBranch>, String> {
+    let current = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&repo_path)
+        .output()
+        .map_err(|e| format!("Failed to run git: {}", e))
+        .and_then(|o| {
+            if o.status.success() {
+                Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            } else {
+                Err(String::from_utf8_lossy(&o.stderr).to_string())
+            }
+        })
+        .unwrap_or_default();
+
+    let output = Command::new("git")
+        .args(["for-each-ref", "refs/heads", "--format=%(refname:short)"])
+        .current_dir(&repo_path)
+        .output()
+        .map_err(|e| format!("Failed to run git for-each-ref: {}", e))?;
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    let branches = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|name| GitBranch {
+            is_current: *name == current,
+            name: name.to_string(),
+        })
+        .collect();
+
+    Ok(branches)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GitCommit {
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    pub date: String,
+    pub message: String,
+}
+
+/// Wonder parity: `wonderDesktop.worktreeCommitState` — recent commits for the panel.
+#[tauri::command]
+pub fn git_get_log(repo_path: String, limit: Option<u32>) -> Result<Vec<GitCommit>, String> {
+    let n = limit.unwrap_or(20).to_string();
+    let output = Command::new("git")
+        .args([
+            "log",
+            &format!("-n{}", n),
+            "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+        ])
+        .current_dir(&repo_path)
+        .output()
+        .map_err(|e| format!("Failed to run git log: {}", e))?;
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    let commits = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split('\u{1f}');
+            Some(GitCommit {
+                hash: parts.next()?.to_string(),
+                short: parts.next()?.to_string(),
+                author: parts.next()?.to_string(),
+                date: parts.next()?.to_string(),
+                message: parts.next()?.to_string(),
+            })
+        })
+        .collect();
+
+    Ok(commits)
+}
+
 #[tauri::command]
 pub fn get_git_diff(repo_path: String, file_path: Option<String>) -> Result<String, String> {
     let mut args = vec!["diff"];

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -37,6 +37,24 @@ pub struct ActiveServer {
 #[derive(Default)]
 pub struct DevServerState {
     pub servers: Arc<Mutex<HashMap<String, ActiveServer>>>,
+    /// Ring buffer of recent output per server id, so `get_dev_server_logs`
+    /// can rehydrate a panel that remounts mid-run (Wonder: getDevServerLogs).
+    pub logs: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
+}
+
+const LOG_BUFFER_CAP: usize = 1000;
+
+fn push_log(
+    logs: &Arc<Mutex<HashMap<String, VecDeque<String>>>>,
+    id: &str,
+    line: String,
+) {
+    let mut map = logs.lock().unwrap();
+    let buf = map.entry(id.to_string()).or_default();
+    if buf.len() >= LOG_BUFFER_CAP {
+        buf.pop_front();
+    }
+    buf.push_back(line);
 }
 
 #[tauri::command]
@@ -172,15 +190,19 @@ pub fn start_dev_server(
 
     let server_id = id.clone();
     let app_handle = app.clone();
+    let logs = state.logs.clone();
+    logs.lock().unwrap().insert(server_id.clone(), VecDeque::new());
 
-    // Stream stdout
+    // Stream stdout (and buffer for later replays)
     if let Some(out) = stdout {
         let sid = server_id.clone();
-        let ah = app_handle.clone();
+        let ah = app.clone();
+        let buf = logs.clone();
         thread::spawn(move || {
             let reader = BufReader::new(out);
             for line in reader.lines() {
                 if let Ok(l) = line {
+                    push_log(&buf, &sid, l.clone());
                     let _ = ah.emit(
                         "devserver:log",
                         DevServerLogEvent {
@@ -193,19 +215,22 @@ pub fn start_dev_server(
         });
     }
 
-    // Stream stderr
+    // Stream stderr (and buffer), prefixed
     if let Some(err) = stderr {
         let sid = server_id.clone();
-        let ah = app_handle.clone();
+        let ah = app.clone();
+        let buf = logs.clone();
         thread::spawn(move || {
             let reader = BufReader::new(err);
             for line in reader.lines() {
                 if let Ok(l) = line {
+                    let prefixed = format!("[err] {}", l);
+                    push_log(&buf, &sid, prefixed.clone());
                     let _ = ah.emit(
                         "devserver:log",
                         DevServerLogEvent {
                             id: sid.clone(),
-                            line: format!("[err] {}", l),
+                            line: prefixed,
                         },
                     );
                 }
@@ -249,6 +274,16 @@ pub fn stop_dev_server(
     } else {
         Err(format!("Server {} not running", id))
     }
+}
+
+/// Wonder parity: `wonderDesktop.getDevServerLogs` — replay buffered output.
+#[tauri::command]
+pub fn get_dev_server_logs(
+    state: tauri::State<DevServerState>,
+    id: String,
+) -> Vec<String> {
+    let map = state.logs.lock().unwrap();
+    map.get(&id).map(|buf| buf.iter().cloned().collect()).unwrap_or_default()
 }
 
 #[tauri::command]

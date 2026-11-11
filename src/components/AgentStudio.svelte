@@ -137,6 +137,8 @@
             if (activeConversationId) {
               api.saveMessage(lastMsg.id, activeConversationId, 'agent', lastMsg.content).catch(() => {});
             }
+            // System notification, like Wonder's agent-done attention flow
+            api.showSystemNotification('Rednow', 'Agent run finished').catch(() => {});
           }
         }
         scrollToBottom();

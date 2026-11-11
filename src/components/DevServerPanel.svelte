@@ -28,6 +28,20 @@
   onMount(async () => {
     refreshConfigs();
 
+    // Rehydrate buffered backend logs so switching tabs doesn't lose output
+    try {
+      const detected = await api.detectDevServers(workspacePath);
+      for (const cfg of detected) {
+        const buffered = await api.getDevServerLogs(cfg.label);
+        if (buffered.length > 0 && logs.length === 0) {
+          logs.push(`>>> replaying ${buffered.length} buffered lines from ${cfg.label}`);
+          logs.push(...buffered.slice(-300));
+        }
+      }
+    } catch {
+      /* backend buffer empty or unavailable */
+    }
+
     unlistenLog = await api.onDevServerLog((payload) => {
       logs.push(payload.line);
       if (logs.length > 500) logs.shift();

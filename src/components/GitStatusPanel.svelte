@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
-  import type { GitStatus } from '../lib/types';
+  import type { GitStatus, GitBranch, GitCommit } from '../lib/types';
 
   let {
     workspacePath = '',
@@ -12,6 +12,8 @@
   } = $props();
 
   let gitStatus = $state<GitStatus | null>(null);
+  let branches = $state<GitBranch[]>([]);
+  let commits = $state<GitCommit[]>([]);
   let activeDiff = $state<string | null>(null);
   let selectedFile = $state<string | null>(null);
   let loading = $state(false);
@@ -21,6 +23,10 @@
     loading = true;
     try {
       gitStatus = await api.getGitStatus(workspacePath);
+      [branches, commits] = await Promise.all([
+        api.gitListBranches(workspacePath).catch(() => []),
+        api.gitGetLog(workspacePath, 10).catch(() => []),
+      ]);
     } catch (e) {
       console.error('Failed to get git status:', e);
     } finally {
@@ -62,10 +68,31 @@
       <span class="branch-name">{gitStatus?.branch || 'main'}</span>
     </div>
 
-    <button class="btn-refresh" onclick={refresh} disabled={loading} title="Refresh Git Status">
-      🔄
-    </button>
+    <div class="header-actions">
+      <button
+        class="btn-refresh"
+        onclick={() => api.revealInFileManager(workspacePath).catch(console.error)}
+        title="Reveal workspace in file manager"
+      >
+        📂
+      </button>
+      <button class="btn-refresh" onclick={refresh} disabled={loading} title="Refresh Git Status">
+        🔄
+      </button>
+    </div>
   </div>
+
+  {#if branches.length > 0}
+    <div class="section">
+      <div class="changes-title">BRANCHES ({branches.length})</div>
+      {#each branches as branch}
+        <div class="branch-row" class:current={branch.is_current}>
+          <span class="branch-marker">{branch.is_current ? '●' : '○'}</span>
+          <span class="branch-label">{branch.name}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
 
   <div class="changes-list">
     <div class="changes-title">
@@ -94,6 +121,18 @@
       </div>
     {/if}
   </div>
+
+  {#if commits.length > 0}
+    <div class="section">
+      <div class="changes-title">RECENT COMMITS</div>
+      {#each commits as commit}
+        <div class="commit-row" title="{commit.hash} — {commit.author}, {commit.date}">
+          <span class="commit-hash">{commit.short}</span>
+          <span class="commit-msg">{commit.message}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
 
   {#if activeDiff !== null}
     <div class="diff-viewer">
@@ -140,6 +179,61 @@
 
   .btn-refresh:hover {
     opacity: 1;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .section {
+    padding: 8px 8px 4px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .branch-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+  }
+
+  .branch-row.current {
+    color: var(--text-main);
+    font-weight: 600;
+  }
+
+  .branch-marker {
+    font-size: 8px;
+    color: var(--accent);
+  }
+
+  .commit-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 3px 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+  }
+
+  .commit-hash {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--amber);
+    flex-shrink: 0;
+  }
+
+  .commit-msg {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .changes-list {

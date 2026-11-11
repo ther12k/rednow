@@ -157,3 +157,10 @@ pub fn pty_kill(state: tauri::State<TerminalState>, id: String) -> Result<(), St
         Err(format!("PTY session not found: {}", id))
     }
 }
+
+/// Wonder parity: `wonderDesktop.listTerminalSessions` — ids of live PTYs.
+#[tauri::command]
+pub fn list_pty_sessions(state: tauri::State<TerminalState>) -> Vec<String> {
+    let sessions = state.sessions.lock().unwrap();
+    sessions.keys().cloned().collect()
+}

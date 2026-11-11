@@ -17,6 +17,19 @@ export interface GitStatus {
   changes: GitFileChange[];
 }
 
+export interface GitBranch {
+  name: string;
+  is_current: boolean;
+}
+
+export interface GitCommit {
+  hash: string;
+  short: string;
+  author: string;
+  date: string;
+  message: string;
+}
+
 export interface WorktreeInfo {
   path: string;
   head: string;
@@ -62,6 +75,7 @@ export interface AgentApprovalRequest {
   tool_name: string;
   description: string;
   details: string;
+  kind: string;
 }
 
 export interface AgentMessage {

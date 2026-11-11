@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   FileEntry,
   GitStatus,
+  GitBranch,
+  GitCommit,
   WorktreeInfo,
   CreateWorktreeResult,
   DevServerConfig,
@@ -41,6 +43,19 @@ export const api = {
   getGitDiff: (repoPath: string, filePath?: string): Promise<string> =>
     invoke('get_git_diff', { repoPath, filePath }),
 
+  gitListBranches: (repoPath: string): Promise<GitBranch[]> =>
+    invoke('git_list_branches', { repoPath }),
+
+  gitGetLog: (repoPath: string, limit?: number): Promise<GitCommit[]> =>
+    invoke('git_get_log', { repoPath, limit }),
+
+  // System
+  revealInFileManager: (path: string): Promise<void> =>
+    invoke('reveal_in_file_manager', { path }),
+
+  showSystemNotification: (title: string, body: string): Promise<void> =>
+    invoke('show_system_notification', { title, body }),
+
   // Worktree Manager
   listWorktrees: (repoPath: string): Promise<WorktreeInfo[]> =>
     invoke('list_worktrees', { repoPath }),
@@ -74,6 +89,9 @@ export const api = {
   stopDevServer: (id: string): Promise<void> =>
     invoke('stop_dev_server', { id }),
 
+  getDevServerLogs: (id: string): Promise<string[]> =>
+    invoke('get_dev_server_logs', { id }),
+
   openExternalUrl: (url: string): Promise<void> =>
     invoke('open_external_url', { url }),
 
@@ -95,6 +113,9 @@ export const api = {
 
   ptyKill: (id: string): Promise<void> =>
     invoke('pty_kill', { id }),
+
+  listPtySessions: (): Promise<string[]> =>
+    invoke('list_pty_sessions'),
 
   onPtyOutput: (callback: (payload: { id: string; data: string }) => void): Promise<UnlistenFn> =>
     listen('pty:output', (event) => callback(event.payload as { id: string; data: string })),

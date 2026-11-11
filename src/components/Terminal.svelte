@@ -16,8 +16,10 @@
   let term: Terminal | null = null;
   let fitAddon: FitAddon | null = null;
   let unlisten: (() => void) | null = null;
+  let resizeObserver: ResizeObserver | null = null;
 
-  onMount(async () => {
+  onMount(() => {
+    (async () => {
     term = new Terminal({
       theme: {
         background: '#0d0d0d',
@@ -68,16 +70,17 @@
       term.writeln(`\r\n\x1b[31m[Rednow PTY Error: ${e}]\x1b[0m\r\n`);
     }
 
-    const resizeObserver = new ResizeObserver(() => {
+    resizeObserver = new ResizeObserver(() => {
       if (fitAddon && term) {
         fitAddon.fit();
         api.ptyResize(sessionId, term.cols, term.rows).catch(() => {});
       }
     });
     resizeObserver.observe(termElement);
+    })();
 
     return () => {
-      resizeObserver.disconnect();
+      resizeObserver?.disconnect();
     };
   });
 

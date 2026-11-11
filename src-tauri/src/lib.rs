@@ -3,6 +3,7 @@ mod craft;
 mod db;
 mod devserver;
 mod git;
+mod system;
 mod terminal;
 mod workspace;
 mod worktree;
@@ -41,9 +42,14 @@ pub fn run() {
             workspace::write_file_content,
             workspace::create_file_or_dir,
             workspace::delete_entry,
+            // System commands (reveal + notifications)
+            system::reveal_in_file_manager,
+            system::show_system_notification,
             // Git commands
             git::get_git_status,
             git::get_git_diff,
+            git::git_list_branches,
+            git::git_get_log,
             // Worktree commands
             worktree::list_worktrees,
             worktree::list_secret_candidates,
@@ -53,12 +59,14 @@ pub fn run() {
             devserver::detect_dev_servers,
             devserver::start_dev_server,
             devserver::stop_dev_server,
+            devserver::get_dev_server_logs,
             devserver::open_external_url,
             // Terminal PTY commands
             terminal::pty_spawn,
             terminal::pty_write,
             terminal::pty_resize,
             terminal::pty_kill,
+            terminal::list_pty_sessions,
             // Agent commands
             agent::detect_agent_providers,
             agent::agent_run_prompt,
