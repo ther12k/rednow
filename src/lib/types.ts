@@ -148,6 +148,13 @@ export interface CraftStatusEvent {
   tool: string;
 }
 
+// Preview capture via craft-anything MCP session
+export interface PreviewCaptureEvent {
+  stage: 'running' | 'done' | 'error';
+  message: string;
+  directory: string | null;
+}
+
 // Command palette (Wonder: setCommandSurface / onCommandSurface)
 export interface PaletteCommand {
   id: string;

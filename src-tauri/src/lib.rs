@@ -91,6 +91,7 @@ pub fn run() {
             craft::craft_tool_run,
             craft::craft_tool_stop,
             craft::craft_list_commands,
+            craft::preview_capture,
             // Database commands
             db::db_list_conversations,
             db::db_create_conversation,

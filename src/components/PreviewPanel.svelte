@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { DevServerConfig } from '../lib/types';
+  import type { DevServerConfig, PreviewCaptureEvent } from '../lib/types';
 
   let {
     workspacePath = '',
@@ -24,6 +24,8 @@
   let historyIndex = $state(-1);
 
   let unlistenStatus: (() => void) | null = null;
+  let unlistenCapture: (() => void) | null = null;
+  let captureState = $state<PreviewCaptureEvent | null>(null);
 
   function navigate(url: string, pushHistory = true) {
     const trimmed = url.trim();
@@ -74,10 +76,15 @@
       else next.delete(payload.id);
       runningIds = next;
     });
+
+    unlistenCapture = await api.onPreviewCapture((payload) => {
+      captureState = payload;
+    });
   });
 
   onDestroy(() => {
     if (unlistenStatus) unlistenStatus();
+    if (unlistenCapture) unlistenCapture();
   });
 
   // Follow external navigation requests (e.g. the Servers tab Preview button)
@@ -135,7 +142,46 @@
       disabled={!currentUrl}
       title="Open in system browser"
     >↗</button>
+
+    <button
+      class="btn-external btn-capture"
+      onclick={() => {
+        if (!currentUrl || captureState?.stage === 'running') return;
+        captureState = { stage: 'running', message: 'Starting capture…', directory: null };
+        api.previewCapture(currentUrl, workspacePath).catch((e) => {
+          captureState = { stage: 'error', message: String(e), directory: null };
+        });
+      }}
+      disabled={!currentUrl || captureState?.stage === 'running'}
+      title="Capture this page (clean-room: screenshots, layout, tokens)"
+    >📸</button>
   </div>
+
+  {#if captureState}
+    <div class="capture-status" class:error={captureState.stage === 'error'}>
+      <span class="capture-msg">
+        {captureState.stage === 'running' ? '⏳ ' : captureState.stage === 'done' ? '✅ ' : '⚠️ '}
+        {captureState.message}
+      </span>
+      {#if captureState.directory}
+        <button
+          class="btn-reveal"
+          onclick={() => {
+            const dir = captureState?.directory;
+            if (dir) api.revealInFileManager(dir).catch(console.error);
+          }}
+        >
+          Reveal
+        </button>
+        <button
+          class="btn-reveal"
+          onclick={() => captureState = null}
+        >
+          ✕
+        </button>
+      {/if}
+    </div>
+  {/if}
 
   <div class="preview-viewport" data-mode={viewport}>
     {#if currentUrl}
@@ -222,6 +268,38 @@
   .viewport-presets .preset-active {
     background: var(--accent-faint);
     color: var(--accent);
+  }
+
+  .capture-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 8px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .capture-status.error .capture-msg {
+    color: var(--red);
+  }
+
+  .capture-msg {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+  }
+
+  .btn-reveal {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    font-size: 10.5px;
+    border-radius: 3px;
+    background: var(--bg-hover);
+    color: var(--text-main);
   }
 
   .preview-viewport {

@@ -19,6 +19,7 @@ import type {
   CraftInfo,
   CraftLogEvent,
   CraftStatusEvent,
+  PreviewCaptureEvent,
   DbConversation,
   DbMessage,
 } from './types';
@@ -257,6 +258,13 @@ export const api = {
 
   onCraftStatus: (callback: (payload: CraftStatusEvent) => void): Promise<UnlistenFn> =>
     listen('craft:status', (event) => callback(event.payload as CraftStatusEvent)),
+
+  // Preview capture (craft-anything MCP session)
+  previewCapture: (url: string, workspace: string): Promise<void> =>
+    invoke('preview_capture', { url, workspace }),
+
+  onPreviewCapture: (callback: (payload: PreviewCaptureEvent) => void): Promise<UnlistenFn> =>
+    listen('preview:capture', (event) => callback(event.payload as PreviewCaptureEvent)),
 
   // Approval policies
   listApprovalPolicies: (workspace: string): Promise<[string, string][]> =>

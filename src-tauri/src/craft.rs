@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
 use std::thread;
 use tauri::{AppHandle, Emitter};
 
@@ -18,19 +19,14 @@ pub fn craft_cli_path() -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Write the MCP config exposing craft-anything's tools to Claude Code runs,
-/// verified against craft-anything v0.4.0 (see docs/re-wonder/FINDINGS.md):
-/// - the MCP server is project-scoped and needs a `craft.json` manifest
-/// - run-code tools (web_site_open...) need `--allow-run` consent headlessly
-/// - `--all-tools` lists every toolset, not just Essentials
-pub fn craft_mcp_config(workspace: &str) -> Option<String> {
-    let cli = craft_cli_path()?;
+/// Ensure the craft-anything project dir + manifest exists for this workspace
+/// (schema: name/request/target/created_ms/updated_ms). Shared by the Claude
+/// MCP attach and the preview capture driver.
+fn ensure_craft_project(workspace: &str) -> Option<PathBuf> {
     let rednow_dir = PathBuf::from(workspace).join(".rednow");
     let project_dir = rednow_dir.join("craft-project");
     fs::create_dir_all(&project_dir).ok()?;
-    let path = rednow_dir.join("mcp.json");
 
-    // Bootstrap the manifest craft-anything requires (schema: name/request/target/created_ms/updated_ms).
     let manifest = project_dir.join("craft.json");
     if !manifest.exists() {
         let now = std::time::SystemTime::now()
@@ -47,6 +43,19 @@ pub fn craft_mcp_config(workspace: &str) -> Option<String> {
         });
         fs::write(&manifest, bootstrap.to_string()).ok()?;
     }
+
+    Some(project_dir)
+}
+
+/// Write the MCP config exposing craft-anything's tools to Claude Code runs,
+/// verified against craft-anything v0.4.0 (see docs/re-wonder/FINDINGS.md):
+/// - the MCP server is project-scoped and needs a `craft.json` manifest
+/// - run-code tools (web_site_open...) need `--allow-run` consent headlessly
+/// - `--all-tools` lists every toolset, not just Essentials
+pub fn craft_mcp_config(workspace: &str) -> Option<String> {
+    let cli = craft_cli_path()?;
+    let project_dir = ensure_craft_project(workspace)?;
+    let path = PathBuf::from(workspace).join(".rednow").join("mcp.json");
 
     let config = serde_json::json!({
         "mcpServers": {
@@ -265,4 +274,178 @@ pub fn craft_list_commands() -> Result<Vec<String>, String> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PreviewCaptureEvent {
+    pub stage: String,   // "running" | "done" | "error"
+    pub message: String,
+    pub directory: Option<String>,
+}
+
+/// Wonder parity: `wonderDesktop.previewCapturePage` — clean-room capture of
+/// the previewed URL (screenshot at 1440/390, measured layout, tokens, a11y
+/// tree) into `<workspace>/.rednow/captures/<ts>/`. Drives one craft-anything
+/// MCP session over stdio — the web tools are session-scoped, so the stateless
+/// CLI cannot hold the page open (see docs/re-wonder/FINDINGS.md).
+#[tauri::command]
+pub fn preview_capture(
+    app: AppHandle,
+    url: String,
+    workspace: String,
+) -> Result<(), String> {
+    let cli = craft_cli_path()
+        .ok_or_else(|| "craft-anything-cli is not installed".to_string())?;
+    let project_dir = ensure_craft_project(&workspace)
+        .ok_or_else(|| "failed to prepare craft project dir".to_string())?;
+
+    let out_dir = PathBuf::from(&workspace)
+        .join(".rednow")
+        .join("captures")
+        .join(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .to_string(),
+        );
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+
+    let emit_app = app.clone();
+    let emit = move |stage: &str, message: String, directory: Option<String>| {
+        let _ = emit_app.emit(
+            "preview:capture",
+            PreviewCaptureEvent {
+                stage: stage.to_string(),
+                message,
+                directory,
+            },
+        );
+    };
+
+    emit("running", format!("Opening {} in a capture session…", url), None);
+
+    thread::spawn(move || {
+        let fail = |msg: String| {
+            emit("error", msg, None);
+        };
+
+        let mut child = match Command::new(&cli)
+            .args([
+                "mcp",
+                "--all-tools",
+                "--project",
+                project_dir.to_string_lossy().as_ref(),
+                "--allow-run",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return fail(format!("Failed to start craft MCP: {}", e)),
+        };
+
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut next_id = 0u64;
+
+        macro_rules! call {
+            ($method:expr, $params:expr, $timeout_secs:expr) => {{
+                next_id += 1;
+                let id = next_id;
+                let msg = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": $method,
+                    "params": $params,
+                    "id": id,
+                });
+                if writeln!(stdin, "{}", msg).and_then(|_| stdin.flush()).is_err() {
+                    return fail("MCP session closed while sending".to_string());
+                }
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs($timeout_secs);
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return fail(format!("Timed out waiting for {} (id {})", $method, id));
+                    }
+                    let line = match rx.recv_timeout(remaining) {
+                        Ok(l) => l,
+                        Err(_) => {
+                            return fail(format!("MCP session closed waiting for {}", $method));
+                        }
+                    };
+                    let parsed: serde_json::Value = match serde_json::from_str(&line) {
+                        Ok(v) => v,
+                        Err(_) => continue, // non-JSON noise
+                    };
+                    if parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                        if parsed.get("error").is_some() {
+                            let err = parsed
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("unknown error");
+                            return fail(format!("{} failed: {}", $method, err));
+                        }
+                        break parsed.get("result").cloned().unwrap_or(serde_json::Value::Null);
+                    }
+                    // notification for another id: ignore
+                }
+            }};
+        }
+
+        // Verified sequence (docs/re-wonder/FINDINGS.md + scripts/craft_capture_site.py)
+        call!("initialize",
+            serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {},
+              "clientInfo": { "name": "rednow-preview", "version": "0.1.0" } }),
+            30);
+        let _ = writeln!(stdin, "{}", serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        }));
+        let _ = stdin.flush();
+
+        call!("tools/call",
+            serde_json::json!({ "name": "project_approvals_set",
+              "arguments": { "project": project_dir.to_string_lossy(), "kind": "web", "mode": "allow" } }),
+            30);
+        emit("running", "Page session approved — opening…".to_string(), None);
+
+        call!("tools/call",
+            serde_json::json!({ "name": "web_site_open", "arguments": { "url": url } }),
+            120);
+        emit("running", "Capturing layout, tokens and screenshots…".to_string(), None);
+
+        call!("tools/call",
+            serde_json::json!({ "name": "web_site_capture",
+              "arguments": { "output_directory": out_dir_str } }),
+            180);
+
+        let _ = child.kill();
+        emit(
+            "done",
+            format!("Captured to {}", out_dir_str),
+            Some(out_dir_str),
+        );
+    });
+
+    Ok(())
 }
