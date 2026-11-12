@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { api } from '../lib/api';
   import type { GitStatus, GitBranch, GitCommit, GhInfo, GhRepo, GhPr } from '../lib/types';
 
@@ -40,13 +40,30 @@
     }
   }
 
-  onMount(() => {
+  let unlistenGitChanged: (() => void) | null = null;
+
+  onMount(async () => {
     refresh();
+
+    // Live status: refresh whenever the watched repo's status digest changes
+    unlistenGitChanged = await api.onGitChanged((payload) => {
+      if (payload.repo_path === workspacePath) {
+        refresh();
+      }
+    });
+  });
+
+  onDestroy(() => {
+    if (unlistenGitChanged) unlistenGitChanged();
   });
 
   $effect(() => {
     if (workspacePath) {
+      api.watchGitStatus(workspacePath).catch(() => {});
       refresh();
+      return () => {
+        api.unwatchGitStatus(workspacePath).catch(() => {});
+      };
     }
   });
 

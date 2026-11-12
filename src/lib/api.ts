@@ -47,6 +47,15 @@ export const api = {
   getGitDiff: (repoPath: string, filePath?: string): Promise<string> =>
     invoke('get_git_diff', { repoPath, filePath }),
 
+  watchGitStatus: (repoPath: string, intervalMs?: number): Promise<void> =>
+    invoke('watch_git_status', { repoPath, intervalMs }),
+
+  unwatchGitStatus: (repoPath: string): Promise<void> =>
+    invoke('unwatch_git_status', { repoPath }),
+
+  onGitChanged: (callback: (payload: { repo_path: string }) => void): Promise<UnlistenFn> =>
+    listen('git:changed', (event) => callback(event.payload as { repo_path: string })),
+
   gitListBranches: (repoPath: string): Promise<GitBranch[]> =>
     invoke('git_list_branches', { repoPath }),
 

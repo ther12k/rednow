@@ -1,5 +1,92 @@
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GitChangedEvent {
+    pub repo_path: String,
+}
+
+#[derive(Default)]
+pub struct GitWatchState {
+    pub stop_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+/// Wonder parity: `wonderDesktop.watchWorktreeChanges` — emit `git:changed`
+/// whenever the repo's status digest changes. Polls the git CLI (no inotify
+/// dependency); one watcher per repo path, re-watching replaces the old one.
+#[tauri::command]
+pub fn watch_git_status(
+    app: AppHandle,
+    state: tauri::State<GitWatchState>,
+    repo_path: String,
+    interval_ms: Option<u64>,
+) -> Result<(), String> {
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state.stop_flags.lock().unwrap();
+        if let Some(old) = map.insert(repo_path.clone(), flag.clone()) {
+            old.store(true, Ordering::SeqCst); // stop the previous watcher
+        }
+    }
+
+    let stop = flag.clone();
+    let interval = std::time::Duration::from_millis(interval_ms.unwrap_or(2000).max(500));
+    let watched_path = repo_path.clone();
+
+    thread::spawn(move || {
+        let mut last: Option<u64> = None;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+
+            let digest = Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&watched_path)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    let mut hasher = DefaultHasher::new();
+                    o.stdout.hash(&mut hasher);
+                    hasher.finish()
+                });
+
+            if let Some(d) = digest {
+                if last.replace(d) != Some(d) {
+                    let _ = app.emit(
+                        "git:changed",
+                        GitChangedEvent {
+                            repo_path: watched_path.clone(),
+                        },
+                    );
+                }
+            }
+
+            thread::sleep(interval);
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn unwatch_git_status(state: tauri::State<GitWatchState>, repo_path: String) -> Result<(), String> {
+    let mut map = state.stop_flags.lock().unwrap();
+    if let Some(flag) = map.remove(&repo_path) {
+        flag.store(true, Ordering::SeqCst);
+        Ok(())
+    } else {
+        Err(format!("No watcher for {}", repo_path))
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct GitFileChange {

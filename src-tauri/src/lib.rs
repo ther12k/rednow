@@ -12,6 +12,7 @@ mod worktree;
 use agent::AgentState;
 use craft::CraftState;
 use devserver::DevServerState;
+use git::GitWatchState;
 use terminal::TerminalState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -21,6 +22,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(db_state)
         .manage(TerminalState::default())
+        .manage(GitWatchState::default())
         .manage(AgentState::default())
         .manage(DevServerState::default())
         .manage(CraftState {
@@ -55,6 +57,9 @@ pub fn run() {
             github::gh_status,
             github::gh_repo_view,
             github::gh_list_prs,
+            // Git status watching
+            git::watch_git_status,
+            git::unwatch_git_status,
             // Worktree commands
             worktree::list_worktrees,
             worktree::list_secret_candidates,
