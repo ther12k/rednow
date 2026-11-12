@@ -17,6 +17,7 @@
   let ghInfo = $state<GhInfo | null>(null);
   let ghRepo = $state<GhRepo | null>(null);
   let ghPrs = $state<GhPr[]>([]);
+  let ghPrsError = $state(false);
   let activeDiff = $state<string | null>(null);
   let selectedFile = $state<string | null>(null);
   let loading = $state(false);
@@ -32,7 +33,15 @@
         api.ghStatus().catch(() => null),
         api.ghRepoView(workspacePath).catch(() => null),
       ]);
-      ghPrs = ghRepo ? await api.ghListPrs(workspacePath, 15).catch(() => []) : [];
+      ghPrs = [];
+      ghPrsError = false;
+      if (ghRepo) {
+        try {
+          ghPrs = await api.ghListPrs(workspacePath, 15);
+        } catch {
+          ghPrsError = true;
+        }
+      }
     } catch (e) {
       console.error('Failed to get git status:', e);
     } finally {
@@ -58,11 +67,14 @@
   });
 
   $effect(() => {
-    if (workspacePath) {
-      api.watchGitStatus(workspacePath).catch(() => {});
+    // Capture the path: teardown must unwatch the repo this effect started,
+    // not whatever workspacePath points at when cleanup runs.
+    const repoPath = workspacePath;
+    if (repoPath) {
+      api.watchGitStatus(repoPath).catch(() => {});
       refresh();
       return () => {
-        api.unwatchGitStatus(workspacePath).catch(() => {});
+        api.unwatchGitStatus(repoPath).catch(() => {});
       };
     }
   });
@@ -163,18 +175,24 @@
         GITHUB{ghInfo?.user ? ` · ${ghInfo.user}` : ''}
       </div>
       <div class="gh-repo" title={ghRepo.url}>{ghRepo.name_with_owner}</div>
-      {#if ghPrs.length > 0}
+      {#if ghPrsError}
+        <div class="gh-empty">
+          Couldn't load pull requests. Check your gh login and connection, then refresh.
+        </div>
+      {:else if ghPrs.length > 0}
         {#each ghPrs as pr}
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div
+          <a
             class="pr-row"
-            onclick={() => api.openExternalUrl(pr.url).catch(console.error)}
+            href={pr.url}
+            onclick={(e) => {
+              e.preventDefault();
+              api.openExternalUrl(pr.url).catch(console.error);
+            }}
             title={pr.url}
           >
             <span class="pr-number">#{pr.number}</span>
             <span class="pr-title">{pr.title}</span>
-          </div>
+          </a>
         {/each}
       {:else}
         <div class="gh-empty">No open pull requests</div>
@@ -304,6 +322,7 @@
     border-radius: 4px;
     font-size: 12px;
     color: var(--text-muted);
+    text-decoration: none;
     cursor: pointer;
     overflow: hidden;
   }

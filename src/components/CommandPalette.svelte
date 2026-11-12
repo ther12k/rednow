@@ -80,28 +80,44 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="palette-backdrop" onclick={onclose}>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <div class="palette" aria-label="Command palette" onclick={(e) => e.stopPropagation()}>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="palette"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+    >
       <input
         bind:this={inputElement}
         bind:value={query}
         class="palette-input"
         type="text"
         placeholder="Type a command…"
+        aria-label="Search commands"
+        role="combobox"
+        aria-expanded="true"
+        aria-controls="command-palette-list"
+        aria-activedescendant={filtered.length > 0 ? `palette-option-${selectedIndex}` : undefined}
         onkeydown={handleKeydown}
       />
 
-      <div class="palette-list">
+      <div class="palette-list" id="command-palette-list" role="listbox" aria-label="Commands">
         {#if filtered.length === 0}
           <div class="palette-empty">No matching commands</div>
         {:else}
           {#each filtered as { cmd }, i}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
             <div
               class="palette-item"
               class:selected={i === selectedIndex}
+              role="option"
+              id={`palette-option-${i}`}
+              aria-selected={i === selectedIndex}
+              tabindex="-1"
               onclick={() => run(cmd)}
               onmousemove={() => (selectedIndex = i)}
             >

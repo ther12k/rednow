@@ -267,7 +267,8 @@
 
   .viewport-presets .preset-active {
     background: var(--accent-faint);
-    color: var(--accent);
+    color: var(--text-main);
+    font-weight: 600;
   }
 
   .capture-status {
@@ -316,7 +317,6 @@
 
   .preview-viewport[data-mode='1440'] iframe {
     width: 1440px;
-    max-width: 100%;
   }
 
   .preview-viewport[data-mode='390'] iframe {
