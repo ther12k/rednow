@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::thread;
@@ -91,8 +92,28 @@ pub struct CraftStatusEvent {
     pub tool: String,
 }
 
+#[derive(Default)]
 pub struct CraftState {
     pub procs: Arc<Mutex<HashMap<String, Child>>>,
+    /// True while a preview capture MCP session is running (one at a time).
+    pub capturing: Arc<AtomicBool>,
+}
+
+/// Ensures the supervised MCP child is killed and reaped on every exit path
+/// (Rust does neither on drop), and clears the capture-in-progress flag.
+struct CaptureGuard {
+    child: Option<Child>,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 #[tauri::command]
@@ -291,25 +312,34 @@ pub struct PreviewCaptureEvent {
 #[tauri::command]
 pub fn preview_capture(
     app: AppHandle,
+    state: tauri::State<CraftState>,
     url: String,
     workspace: String,
 ) -> Result<(), String> {
+    if state
+        .capturing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("A capture is already running — wait for it to finish".to_string());
+    }
+
     let cli = craft_cli_path()
         .ok_or_else(|| "craft-anything-cli is not installed".to_string())?;
     let project_dir = ensure_craft_project(&workspace)
         .ok_or_else(|| "failed to prepare craft project dir".to_string())?;
 
-    let out_dir = PathBuf::from(&workspace)
-        .join(".rednow")
-        .join("captures")
-        .join(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .to_string(),
-        );
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    // web_site_capture requires a NONEXISTENT destination (artifact_tools.rs
+    // rejects any existing dir), so create only the parent and pass a fresh leaf.
+    let captures_root = PathBuf::from(&workspace).join(".rednow").join("captures");
+    fs::create_dir_all(&captures_root).map_err(|e| e.to_string())?;
+    let out_dir = captures_root.join(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .to_string(),
+    );
     let out_dir_str = out_dir.to_string_lossy().to_string();
 
     let emit_app = app.clone();
@@ -326,6 +356,8 @@ pub fn preview_capture(
 
     emit("running", format!("Opening {} in a capture session…", url), None);
 
+    let capturing_flag = state.inner().capturing.clone();
+
     thread::spawn(move || {
         let fail = |msg: String| {
             emit("error", msg, None);
@@ -338,6 +370,7 @@ pub fn preview_capture(
                 "--project",
                 project_dir.to_string_lossy().as_ref(),
                 "--allow-run",
+                "--clean-room",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -364,7 +397,13 @@ pub fn preview_capture(
             }
         });
 
-        let mut stdin = child.stdin.take().unwrap();
+        // Every early return below unwinds through the guard: flag cleared,
+        // child killed and reaped.
+        let mut guard = CaptureGuard {
+            child: Some(child),
+            flag: capturing_flag,
+        };
+        let mut stdin = guard.child.as_mut().unwrap().stdin.take().unwrap();
         let mut next_id = 0u64;
 
         macro_rules! call {
@@ -406,6 +445,19 @@ pub fn preview_capture(
                                 .unwrap_or("unknown error");
                             return fail(format!("{} failed: {}", $method, err));
                         }
+                        // Tool failures arrive as successful JSON-RPC results
+                        // with isError: true (crates/mcp/src/lib.rs:808).
+                        if parsed
+                            .pointer("/result/isError")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            let text = parsed
+                                .pointer("/result/content/0/text")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("tool failed");
+                            return fail(format!("{} failed: {}", $method, text));
+                        }
                         break parsed.get("result").cloned().unwrap_or(serde_json::Value::Null);
                     }
                     // notification for another id: ignore
@@ -439,7 +491,22 @@ pub fn preview_capture(
               "arguments": { "output_directory": out_dir_str } }),
             180);
 
-        let _ = child.kill();
+        // Graceful exit first: closing stdin lets the MCP server finish
+        // in-flight work and shut the browser down cleanly; the guard's
+        // kill+wait is the fallback.
+        drop(stdin);
+        if let Some(c) = guard.child.as_mut() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match c.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() >= deadline => break,
+                    Ok(None) => thread::sleep(std::time::Duration::from_millis(100)),
+                    Err(_) => break,
+                }
+            }
+        }
+        drop(guard);
         emit(
             "done",
             format!("Captured to {}", out_dir_str),

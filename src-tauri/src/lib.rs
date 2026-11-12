@@ -25,9 +25,7 @@ pub fn run() {
         .manage(GitWatchState::default())
         .manage(AgentState::default())
         .manage(DevServerState::default())
-        .manage(CraftState {
-            procs: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        })
+        .manage(CraftState::default())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
