@@ -5,6 +5,9 @@ import type {
   GitStatus,
   GitBranch,
   GitCommit,
+  GhInfo,
+  GhRepo,
+  GhPr,
   WorktreeInfo,
   CreateWorktreeResult,
   DevServerConfig,
@@ -49,6 +52,15 @@ export const api = {
 
   gitGetLog: (repoPath: string, limit?: number): Promise<GitCommit[]> =>
     invoke('git_get_log', { repoPath, limit }),
+
+  // GitHub (read-only, via gh)
+  ghStatus: (): Promise<GhInfo> => invoke('gh_status'),
+
+  ghRepoView: (repoPath: string): Promise<GhRepo | null> =>
+    invoke('gh_repo_view', { repoPath }),
+
+  ghListPrs: (repoPath: string, limit?: number): Promise<GhPr[]> =>
+    invoke('gh_list_prs', { repoPath, limit }),
 
   // System
   revealInFileManager: (path: string): Promise<void> =>

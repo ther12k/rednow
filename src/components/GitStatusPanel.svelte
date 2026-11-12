@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
-  import type { GitStatus, GitBranch, GitCommit } from '../lib/types';
+  import type { GitStatus, GitBranch, GitCommit, GhInfo, GhRepo, GhPr } from '../lib/types';
 
   let {
     workspacePath = '',
@@ -14,6 +14,9 @@
   let gitStatus = $state<GitStatus | null>(null);
   let branches = $state<GitBranch[]>([]);
   let commits = $state<GitCommit[]>([]);
+  let ghInfo = $state<GhInfo | null>(null);
+  let ghRepo = $state<GhRepo | null>(null);
+  let ghPrs = $state<GhPr[]>([]);
   let activeDiff = $state<string | null>(null);
   let selectedFile = $state<string | null>(null);
   let loading = $state(false);
@@ -23,10 +26,13 @@
     loading = true;
     try {
       gitStatus = await api.getGitStatus(workspacePath);
-      [branches, commits] = await Promise.all([
+      [branches, commits, ghInfo, ghRepo] = await Promise.all([
         api.gitListBranches(workspacePath).catch(() => []),
         api.gitGetLog(workspacePath, 10).catch(() => []),
+        api.ghStatus().catch(() => null),
+        api.ghRepoView(workspacePath).catch(() => null),
       ]);
+      ghPrs = ghRepo ? await api.ghListPrs(workspacePath, 15).catch(() => []) : [];
     } catch (e) {
       console.error('Failed to get git status:', e);
     } finally {
@@ -134,6 +140,36 @@
     </div>
   {/if}
 
+  {#if ghRepo && ghRepo.name_with_owner}
+    <div class="section">
+      <div class="changes-title">
+        GITHUB{ghInfo?.user ? ` · ${ghInfo.user}` : ''}
+      </div>
+      <div class="gh-repo" title={ghRepo.url}>{ghRepo.name_with_owner}</div>
+      {#if ghPrs.length > 0}
+        {#each ghPrs as pr}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="pr-row"
+            onclick={() => api.openExternalUrl(pr.url).catch(console.error)}
+            title={pr.url}
+          >
+            <span class="pr-number">#{pr.number}</span>
+            <span class="pr-title">{pr.title}</span>
+          </div>
+        {/each}
+      {:else}
+        <div class="gh-empty">No open pull requests</div>
+      {/if}
+    </div>
+  {:else if ghInfo?.authed}
+    <div class="section">
+      <div class="changes-title">GITHUB</div>
+      <div class="gh-empty">No GitHub remote for this workspace</div>
+    </div>
+  {/if}
+
   {#if activeDiff !== null}
     <div class="diff-viewer">
       <div class="diff-header">
@@ -234,6 +270,49 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .gh-repo {
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-main);
+  }
+
+  .pr-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    overflow: hidden;
+  }
+
+  .pr-row:hover {
+    background: var(--bg-hover);
+    color: var(--text-main);
+  }
+
+  .pr-number {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .pr-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .gh-empty {
+    padding: 3px 8px 6px;
+    font-size: 12px;
+    color: var(--text-faint);
   }
 
   .changes-list {

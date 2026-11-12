@@ -3,6 +3,7 @@ mod craft;
 mod db;
 mod devserver;
 mod git;
+mod github;
 mod system;
 mod terminal;
 mod workspace;
@@ -50,6 +51,10 @@ pub fn run() {
             git::get_git_diff,
             git::git_list_branches,
             git::git_get_log,
+            // GitHub (read-only, via gh)
+            github::gh_status,
+            github::gh_repo_view,
+            github::gh_list_prs,
             // Worktree commands
             worktree::list_worktrees,
             worktree::list_secret_candidates,

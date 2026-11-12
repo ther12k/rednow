@@ -30,6 +30,25 @@ export interface GitCommit {
   message: string;
 }
 
+// GitHub (read-only, via gh)
+export interface GhInfo {
+  installed: boolean;
+  authed: boolean;
+  user: string | null;
+}
+
+export interface GhRepo {
+  name_with_owner: string;
+  url: string;
+}
+
+export interface GhPr {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+}
+
 export interface WorktreeInfo {
   path: string;
   head: string;
