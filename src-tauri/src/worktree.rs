@@ -202,7 +202,11 @@ pub fn remove_worktree(
 
 /// Wonder parity: `wonderDesktop.revertWorktreeChanges` — discard uncommitted
 /// changes in a worktree. Without paths: hard reset + clean (full revert);
-/// with paths: checkout + clean only those paths.
+/// with paths: per-path revert. Selections are literal (GIT_LITERAL_PATHSPECS)
+/// so a name like `file[1].txt` can never glob-match its neighbors, and
+/// `checkout HEAD --` restores both index and worktree so staged edits are
+/// discarded too. Untracked selections (checkout rejects them) fall through
+/// to `clean`.
 #[tauri::command]
 pub fn revert_worktree_changes(
     worktree_path: String,
@@ -211,6 +215,7 @@ pub fn revert_worktree_changes(
     let run = |args: &[&str]| -> Result<(), String> {
         let output = Command::new("git")
             .args(args)
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .current_dir(&worktree_path)
             .output()
             .map_err(|e| format!("Failed to run git {}: {}", args[0], e))?;
@@ -222,15 +227,22 @@ pub fn revert_worktree_changes(
 
     match paths.as_deref() {
         Some(ps) if !ps.is_empty() => {
-            let owned: Vec<String> = ps.to_vec();
-            let mut checkout = vec!["checkout".to_string(), "--".to_string()];
-            checkout.extend(owned.iter().cloned());
-            let refs: Vec<&str> = checkout.iter().map(|s| s.as_str()).collect();
-            run(&refs)?;
-            let mut clean = vec!["clean".to_string(), "-fd".to_string(), "--".to_string()];
-            clean.extend(owned.iter().cloned());
-            let refs: Vec<&str> = clean.iter().map(|s| s.as_str()).collect();
-            run(&refs)
+            for p in ps {
+                // Tracked (incl. staged): restore index+worktree from HEAD.
+                if run(&["checkout", "HEAD", "--", p]).is_ok() {
+                    continue;
+                }
+                // Untracked: remove from disk. A staged-but-new file is left
+                // alone by clean (it's in the index) and reported honestly.
+                run(&["clean", "-fd", "--", p]).map_err(|e| {
+                    format!(
+                        "Could not revert '{}': not in HEAD and clean failed: {}",
+                        p.trim(),
+                        e
+                    )
+                })?;
+            }
+            Ok(())
         }
         _ => {
             run(&["reset", "--hard", "HEAD"])?;

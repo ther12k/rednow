@@ -47,17 +47,40 @@ pub fn watch_git_status(
                 break;
             }
 
-            let digest = Command::new("git")
-                .args(["status", "--porcelain"])
-                .current_dir(&watched_path)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    let mut hasher = DefaultHasher::new();
-                    o.stdout.hash(&mut hasher);
-                    hasher.finish()
-                });
+            // Digest porcelain status + HEAD identity + diff text, so branch
+            // switches, clean commits and further edits to already-modified
+            // files all change the hash (status text alone misses them).
+            let digest = (|| -> Option<u64> {
+                let status = Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .current_dir(&watched_path)
+                    .output()
+                    .ok()?;
+                if !status.status.success() {
+                    return None;
+                }
+                let mut hasher = DefaultHasher::new();
+                status.stdout.hash(&mut hasher);
+                if let Some(head) = Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&watched_path)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                {
+                    head.stdout.hash(&mut hasher);
+                }
+                if let Some(diff) = Command::new("git")
+                    .args(["diff", "HEAD"])
+                    .current_dir(&watched_path)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                {
+                    diff.stdout.hash(&mut hasher);
+                }
+                Some(hasher.finish())
+            })();
 
             if let Some(d) = digest {
                 if last.replace(d) != Some(d) {
