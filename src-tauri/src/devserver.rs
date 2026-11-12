@@ -261,6 +261,9 @@ pub fn stop_dev_server(
     let mut map = state.servers.lock().unwrap();
     if let Some(mut s) = map.remove(&id) {
         let _ = s.child.kill();
+        // Evict the retained buffer with the process, so stopped-server
+        // histories don't accumulate forever.
+        state.logs.lock().unwrap().remove(&id);
         let _ = app.emit(
             "devserver:status",
             DevServerStatusEvent {

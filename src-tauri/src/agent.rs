@@ -126,7 +126,8 @@ pub fn list_agent_models() -> Vec<AgentModelInfo> {
                 if !id.is_empty() && !seen.iter().any(|s| s == id) {
                     seen.push(id.to_string());
                     models.push(AgentModelInfo {
-                        is_default: models.is_empty(),
+                        // The first configured model is the CLI's own default.
+                        is_default: seen.len() == 1,
                         provider: "Claude Code".to_string(),
                         label: format!("{} (configured)", id),
                         id: id.to_string(),
@@ -136,10 +137,22 @@ pub fn list_agent_models() -> Vec<AgentModelInfo> {
         }
     }
 
+    // Native Claude installs with no configured env keep their working CLI
+    // default: an empty id means run_agent_prompt passes no --model at all.
+    // The GLM catalog is offered but never forced as default.
+    if models.is_empty() {
+        models.push(AgentModelInfo {
+            is_default: true,
+            provider: "Claude Code".to_string(),
+            label: "CLI default".to_string(),
+            id: String::new(),
+        });
+    }
+
     for id in ["glm-4.6", "glm-4.5-air"] {
         if !seen.iter().any(|s| s == id) {
             models.push(AgentModelInfo {
-                is_default: models.is_empty(),
+                is_default: false,
                 provider: "Claude Code".to_string(),
                 label: id.to_string(),
                 id: id.to_string(),
