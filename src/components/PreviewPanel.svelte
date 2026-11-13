@@ -2,6 +2,7 @@
   import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '../lib/api';
   import type { DevServerConfig, PreviewCaptureEvent } from '../lib/types';
+  import CaptureInspector from './CaptureInspector.svelte';
 
   let {
     workspacePath = '',
@@ -26,6 +27,8 @@
   let unlistenStatus: (() => void) | null = null;
   let unlistenCapture: (() => void) | null = null;
   let captureState = $state<PreviewCaptureEvent | null>(null);
+  let inspectDir = $state('');
+  let mode = $state<'page' | 'inspect'>('page');
 
   function navigate(url: string, pushHistory = true) {
     const trimmed = url.trim();
@@ -79,6 +82,9 @@
 
     unlistenCapture = await api.onPreviewCapture((payload) => {
       captureState = payload;
+      if (payload.stage === 'done' && payload.directory) {
+        inspectDir = payload.directory;
+      }
     });
   });
 
@@ -167,6 +173,15 @@
         <button
           class="btn-reveal"
           onclick={() => {
+            mode = 'inspect';
+          }}
+          disabled={mode === 'inspect'}
+        >
+          Inspect
+        </button>
+        <button
+          class="btn-reveal"
+          onclick={() => {
             const dir = captureState?.directory;
             if (dir) api.revealInFileManager(dir).catch(console.error);
           }}
@@ -184,7 +199,17 @@
   {/if}
 
   <div class="preview-viewport" data-mode={viewport}>
-    {#if currentUrl}
+    {#if mode === 'inspect' && inspectDir}
+      <div class="inspect-wrap">
+        <div class="inspect-bar">
+          <button class="btn-reveal" onclick={() => (mode = 'page')}>← Back to page</button>
+          <span class="inspect-hint">Measured from the latest capture (clean-room)</span>
+        </div>
+        <div class="inspect-body">
+          <CaptureInspector captureDir={inspectDir} />
+        </div>
+      </div>
+    {:else if currentUrl}
       {#key iframeKey}
         <iframe src={currentUrl} title="App preview"></iframe>
       {/key}
@@ -309,6 +334,36 @@
     display: flex;
     justify-content: center;
     background: var(--bg-app);
+  }
+
+  .inspect-wrap {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+  }
+
+  .inspect-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 8px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .inspect-hint {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .inspect-body {
+    flex: 1;
+    overflow: hidden;
   }
 
   .preview-viewport[data-mode='full'] iframe {
