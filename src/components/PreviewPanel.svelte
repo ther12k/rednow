@@ -26,9 +26,24 @@
 
   let unlistenStatus: (() => void) | null = null;
   let unlistenCapture: (() => void) | null = null;
+  let unlistenGit: (() => void) | null = null;
   let captureState = $state<PreviewCaptureEvent | null>(null);
   let inspectDir = $state('');
   let mode = $state<'page' | 'inspect'>('page');
+  let autoReload = $state(true);
+  let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Wonder parity: previewAutoReload — reload local previews when the
+  // workspace's files change (git watcher events, debounced).
+  function scheduleAutoReload() {
+    if (!autoReload || !currentUrl || mode !== 'page') return;
+    if (!/^https?:\/\/(localhost|127\.0\.0\.1)/.test(currentUrl)) return;
+    if (reloadTimer) clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => {
+      reloadTimer = null;
+      iframeKey++;
+    }, 800);
+  }
 
   function navigate(url: string, pushHistory = true) {
     const trimmed = url.trim();
@@ -86,11 +101,27 @@
         inspectDir = payload.directory;
       }
     });
+
+    unlistenGit = await api.onGitChanged(() => scheduleAutoReload());
   });
 
   onDestroy(() => {
     if (unlistenStatus) unlistenStatus();
     if (unlistenCapture) unlistenCapture();
+    if (unlistenGit) unlistenGit();
+    if (reloadTimer) clearTimeout(reloadTimer);
+  });
+
+  // Keep our own ref on the repo watcher so reloads work while any preview
+  // is open, regardless of which sidebar tab is active.
+  $effect(() => {
+    const repoPath = workspacePath;
+    if (repoPath) {
+      api.watchGitStatus(repoPath).catch(() => {});
+      return () => {
+        api.unwatchGitStatus(repoPath).catch(() => {});
+      };
+    }
   });
 
   // Follow external navigation requests (e.g. the Servers tab Preview button)
@@ -148,6 +179,13 @@
       disabled={!currentUrl}
       title="Open in system browser"
     >↗</button>
+
+    <button
+      class="btn-external btn-capture"
+      onclick={() => (autoReload = !autoReload)}
+      class:preset-active={autoReload}
+      title={autoReload ? 'Auto-reload on file changes: ON' : 'Auto-reload on file changes: OFF'}
+    >↻</button>
 
     <button
       class="btn-external btn-capture"

@@ -13,14 +13,23 @@ pub struct GitChangedEvent {
     pub repo_path: String,
 }
 
+/// Refcounted per-repo watcher: multiple panels (Git status, preview
+/// auto-reload) can watch the same repo; the thread stops only when the
+/// last watcher drops out.
+struct WatchHandle {
+    stop: Arc<AtomicBool>,
+    refs: usize,
+}
+
 #[derive(Default)]
 pub struct GitWatchState {
-    pub stop_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    watchers: Arc<Mutex<HashMap<String, WatchHandle>>>,
 }
 
 /// Wonder parity: `wonderDesktop.watchWorktreeChanges` — emit `git:changed`
 /// whenever the repo's status digest changes. Polls the git CLI (no inotify
-/// dependency); one watcher per repo path, re-watching replaces the old one.
+/// dependency); one watcher per repo path, refcounted, re-watching restarts
+/// the poll thread with fresh parameters.
 #[tauri::command]
 pub fn watch_git_status(
     app: AppHandle,
@@ -30,9 +39,23 @@ pub fn watch_git_status(
 ) -> Result<(), String> {
     let flag = Arc::new(AtomicBool::new(false));
     {
-        let mut map = state.stop_flags.lock().unwrap();
-        if let Some(old) = map.insert(repo_path.clone(), flag.clone()) {
-            old.store(true, Ordering::SeqCst); // stop the previous watcher
+        let mut map = state.watchers.lock().unwrap();
+        match map.get_mut(&repo_path) {
+            Some(h) => {
+                // Fresh thread/interval for the new subscriber; keep refcount.
+                h.stop.store(true, Ordering::SeqCst);
+                h.stop = flag.clone();
+                h.refs += 1;
+            }
+            None => {
+                map.insert(
+                    repo_path.clone(),
+                    WatchHandle {
+                        stop: flag.clone(),
+                        refs: 1,
+                    },
+                );
+            }
         }
     }
 
@@ -102,13 +125,20 @@ pub fn watch_git_status(
 
 #[tauri::command]
 pub fn unwatch_git_status(state: tauri::State<GitWatchState>, repo_path: String) -> Result<(), String> {
-    let mut map = state.stop_flags.lock().unwrap();
-    if let Some(flag) = map.remove(&repo_path) {
-        flag.store(true, Ordering::SeqCst);
-        Ok(())
-    } else {
-        Err(format!("No watcher for {}", repo_path))
+    let mut map = state.watchers.lock().unwrap();
+    let last_ref = match map.get_mut(&repo_path) {
+        Some(h) => {
+            h.refs = h.refs.saturating_sub(1);
+            h.refs == 0
+        }
+        None => return Err(format!("No watcher for {}", repo_path)),
+    };
+    if last_ref {
+        if let Some(h) = map.remove(&repo_path) {
+            h.stop.store(true, Ordering::SeqCst);
+        }
     }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
