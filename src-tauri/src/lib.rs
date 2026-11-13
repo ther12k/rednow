@@ -105,6 +105,11 @@ pub fn run() {
             db::db_get_approval_policy,
             db::db_set_approval_policy,
             db::db_list_approval_policies,
+            // Workspace memory notes
+            db::memory_list_notes,
+            db::memory_create_note,
+            db::memory_update_note,
+            db::memory_delete_note,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");

@@ -13,11 +13,12 @@
   import FigmaPanel from './components/FigmaPanel.svelte';
   import CraftPanel from './components/CraftPanel.svelte';
   import PreviewPanel from './components/PreviewPanel.svelte';
+  import MemoryPanel from './components/MemoryPanel.svelte';
 
   // Workspace State
   let workspacePath = $state('/home/rizky/Workspace/Learning/rednow');
   let fileTree = $state<FileEntry[]>([]);
-  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft'>('files');
+  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory'>('files');
   let agentPrompt = $state('');
 
   // Editor State
@@ -152,7 +153,7 @@
 
   const currentTab = $derived(openTabs.find((t) => t.path === activeFilePath));
 
-  function goToTab(tab: 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft') {
+  function goToTab(tab: 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory') {
     activeTab = tab;
     showSidebar = true;
   }
@@ -168,6 +169,7 @@
     { id: 'tab-servers', label: 'Go to Dev Servers', hint: 'Sidebar', keywords: 'preview run', action: () => goToTab('servers') },
     { id: 'tab-figma', label: 'Go to Figma', hint: 'Sidebar', action: () => goToTab('figma') },
     { id: 'tab-craft', label: 'Go to RE Engine', hint: 'Sidebar', keywords: 'craft reverse engineer', action: () => goToTab('craft') },
+    { id: 'tab-memory', label: 'Go to Workspace Memory', hint: 'Sidebar', keywords: 'notes remember agent context', action: () => goToTab('memory') },
     { id: 'save-file', label: 'Save Active File', hint: 'Ctrl+S', action: saveActiveFile },
     { id: 'refresh-workspace', label: 'Refresh Workspace', action: () => loadWorkspace(workspacePath) },
     {
@@ -309,6 +311,14 @@
           >
             RE
           </button>
+          <button
+            class="tab-btn"
+            class:active={activeTab === 'memory'}
+            onclick={() => (activeTab = 'memory')}
+            title="Workspace memory injected into agent runs"
+          >
+            Memory
+          </button>
         </div>
 
         <div class="sidebar-content">
@@ -381,6 +391,8 @@
                 showAgentStudio = true;
               }}
             />
+          {:else if activeTab === 'memory'}
+            <MemoryPanel {workspacePath} />
           {/if}
         </div>
       </aside>

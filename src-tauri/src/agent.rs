@@ -263,13 +263,33 @@ pub fn agent_run_prompt(
             );
         };
 
+        // Attach durable workspace memory to every run (Wonder parity: their
+        // agent reads the project's memory) — up to 10 notes, 600 chars each.
+        let notes = crate::db::memory_list_notes_inner(&db, workspace.clone(), 10);
+        let full_prompt = if notes.is_empty() {
+            prompt.clone()
+        } else {
+            let mut block =
+                String::from("[Workspace memory — durable notes about this project]\n");
+            for n in &notes {
+                let content: String = n.content.chars().take(600).collect();
+                block.push_str(&format!("- {}: {}\n", n.title, content.trim_end()));
+            }
+            block.push_str("[End workspace memory]\n\n");
+            emit_chunk(
+                &format!("[workspace memory: {} notes attached]\n", notes.len()),
+                false,
+            );
+            format!("{}{}", block, prompt)
+        };
+
         if provider == "Claude Code" {
             run_claude_streaming(
                 &app_handle,
                 &db,                &run_id,
                 &conversation_id,
                 &workspace,
-                &prompt,
+                &full_prompt,
                 saved_session,
                 model,
                 &emit_chunk,
@@ -294,11 +314,11 @@ pub fn agent_run_prompt(
                 }
                 Err(e) => {
                     emit_chunk(&format!("Codex error: {}\nFalling back to Rednow Assistant.\n", e), false);
-                    run_local_assistant(&app_handle, &run_id, &workspace, &prompt, &emit_chunk, emit_plan, &cancel_flag, &approvals_map, &db);
+                    run_local_assistant(&app_handle, &run_id, &workspace, &full_prompt, &emit_chunk, emit_plan, &cancel_flag, &approvals_map, &db);
                 }
             }
         } else {
-            run_local_assistant(&app_handle, &run_id, &workspace, &prompt, &emit_chunk, emit_plan, &cancel_flag, &approvals_map, &db);
+            run_local_assistant(&app_handle, &run_id, &workspace, &full_prompt, &emit_chunk, emit_plan, &cancel_flag, &approvals_map, &db);
         }
     });
 

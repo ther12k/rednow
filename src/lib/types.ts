@@ -129,6 +129,17 @@ export interface DbMessage {
   created_at: number;
 }
 
+// Workspace memory notes (injected into agent runs)
+export interface MemoryNote {
+  id: string;
+  workspace: string;
+  title: string;
+  content: string;
+  tags: string;
+  created_at: number;
+  updated_at: number;
+}
+
 // Craft Anything RE engine
 export interface CraftInfo {
   installed: boolean;

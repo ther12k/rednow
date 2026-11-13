@@ -89,6 +89,16 @@ pub fn init_db() -> Result<DbState, String> {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (workspace, kind)
         );
+
+        CREATE TABLE IF NOT EXISTS memory_notes (
+            id TEXT PRIMARY KEY,
+            workspace TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
         ",
     )
     .map_err(|e| format!("Failed to initialize database tables: {}", e))?;
@@ -416,7 +426,118 @@ pub fn db_list_approval_policies(
     Ok(list)
 }
 
+// ---- Workspace memory notes (Wonder parity: listMemoryProjects/readMemoryPage) ----
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct MemoryNote {
+    pub id: String,
+    pub workspace: String,
+    pub title: String,
+    pub content: String,
+    pub tags: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[tauri::command]
+pub fn memory_list_notes(
+    state: tauri::State<DbState>,
+    workspace: String,
+) -> Result<Vec<MemoryNote>, String> {
+    Ok(memory_list_notes_inner(state.inner(), workspace, 100))
+}
+
+#[tauri::command]
+pub fn memory_create_note(
+    state: tauri::State<DbState>,
+    id: String,
+    workspace: String,
+    title: String,
+    content: String,
+    tags: String,
+) -> Result<MemoryNote, String> {
+    let conn = state.conn.lock().unwrap();
+    let now = current_timestamp();
+    conn.execute(
+        "INSERT INTO memory_notes (id, workspace, title, content, tags, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        params![id, workspace, title, content, tags, now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(MemoryNote {
+        id,
+        workspace,
+        title,
+        content,
+        tags,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+#[tauri::command]
+pub fn memory_update_note(
+    state: tauri::State<DbState>,
+    id: String,
+    title: String,
+    content: String,
+    tags: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    let now = current_timestamp();
+    conn.execute(
+        "UPDATE memory_notes SET title = ?2, content = ?3, tags = ?4, updated_at = ?5 WHERE id = ?1",
+        params![id, title, content, tags, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn memory_delete_note(state: tauri::State<DbState>, id: String) -> Result<(), String> {
+    let conn = state.conn.lock().unwrap();
+    conn.execute("DELETE FROM memory_notes WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // ---- Inner helpers (callable from other modules without tauri::State wrapper) ----
+
+pub fn memory_list_notes_inner(
+    db: &DbState,
+    workspace: String,
+    limit: usize,
+) -> Vec<MemoryNote> {
+    let conn = match db.conn.lock() {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let mut stmt = match conn.prepare(
+        "SELECT id, workspace, title, content, tags, created_at, updated_at
+         FROM memory_notes WHERE workspace = ?1 ORDER BY updated_at DESC LIMIT ?2",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+
+    let rows = stmt.query_map(params![workspace, limit as i64], |row| {
+        Ok(MemoryNote {
+            id: row.get(0)?,
+            workspace: row.get(1)?,
+            title: row.get(2)?,
+            content: row.get(3)?,
+            tags: row.get(4)?,
+            created_at: row.get(5)?,
+            updated_at: row.get(6)?,
+        })
+    });
+
+    match rows {
+        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
 
 pub fn db_get_agent_session_inner(
     db: &DbState,

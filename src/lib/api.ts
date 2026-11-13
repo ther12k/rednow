@@ -22,6 +22,7 @@ import type {
   PreviewCaptureEvent,
   DbConversation,
   DbMessage,
+  MemoryNote,
 } from './types';
 
 export const api = {
@@ -269,4 +270,28 @@ export const api = {
   // Approval policies
   listApprovalPolicies: (workspace: string): Promise<[string, string][]> =>
     invoke('db_list_approval_policies', { workspace }),
+
+  // Workspace memory notes
+  listMemoryNotes: (workspace: string): Promise<MemoryNote[]> =>
+    invoke('memory_list_notes', { workspace }),
+
+  createMemoryNote: (
+    id: string,
+    workspace: string,
+    title: string,
+    content: string,
+    tags: string
+  ): Promise<MemoryNote> =>
+    invoke('memory_create_note', { id, workspace, title, content, tags }),
+
+  updateMemoryNote: (
+    id: string,
+    title: string,
+    content: string,
+    tags: string
+  ): Promise<void> =>
+    invoke('memory_update_note', { id, title, content, tags }),
+
+  deleteMemoryNote: (id: string): Promise<void> =>
+    invoke('memory_delete_note', { id }),
 };
