@@ -124,3 +124,62 @@ pub fn delete_entry(path: String) -> Result<(), String> {
         fs::remove_file(p).map_err(|e| e.to_string())
     }
 }
+
+/// Wonder parity: `wonderDesktop.cloneRepo` — clone a git URL into
+/// `parent_dir/<name>` and return the target path. Async so slow network
+/// clones never block the main thread. Derives the folder name from the
+/// URL (last segment, .git stripped); refuses to touch existing targets.
+#[tauri::command]
+pub async fn clone_repository(url: String, parent_dir: String) -> Result<String, String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("Repository URL cannot be empty".to_string());
+    }
+
+    let name = url
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".git")
+        .to_string();
+    if name.is_empty()
+        || name.len() > 100
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("Could not derive a valid folder name from that URL".to_string());
+    }
+
+    let parent = PathBuf::from(&parent_dir);
+    if !parent.is_dir() {
+        return Err(format!("Destination folder does not exist: {}", parent_dir));
+    }
+    let target = parent.join(&name);
+    if target.exists() {
+        return Err(format!("Target already exists: {}", target.display()));
+    }
+
+    let target_str = target.to_string_lossy().to_string();
+    let url_clone = url.clone();
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new("git")
+            .args(["clone", &url_clone, &target_str])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("Clone task failed: {}", e))?
+    .map_err(|e| format!("Failed to run git clone: {}", e))?;
+
+    if !output.status.success() {
+        // Remove any partial clone before reporting
+        let _ = fs::remove_dir_all(&target);
+        return Err(format!(
+            "Clone failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(target.to_string_lossy().to_string())
+}

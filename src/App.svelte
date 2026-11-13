@@ -38,6 +38,11 @@
   let showPreview = $state(false);
   let previewUrl = $state('');
   let paletteOpen = $state(false);
+  let showClone = $state(false);
+  let cloneUrl = $state('');
+  let cloneParent = $state('');
+  let cloneBusy = $state(false);
+  let cloneError = $state<string | null>(null);
 
   // New File/Folder state
   let showNewEntryInput = $state<'file' | 'dir' | null>(null);
@@ -133,8 +138,7 @@
     }
   }
 
-  async function createNewEntry() {
-    if (!newEntryName.trim() || !showNewEntryInput) return;
+  async function createNewEntry() {    if (!newEntryName.trim() || !showNewEntryInput) return;
     const fullPath = workspacePath + '/' + newEntryName.trim();
     const isDir = showNewEntryInput === 'dir';
 
@@ -152,6 +156,30 @@
   }
 
   const currentTab = $derived(openTabs.find((t) => t.path === activeFilePath));
+
+  function openCloneCard() {
+    showClone = !showClone;
+    cloneError = null;
+    // Default destination: sibling of the current workspace's folder
+    const ws = workspacePath.replace(/\/$/, '');
+    cloneParent = ws.split('/').slice(0, -1).join('/') || ws;
+  }
+
+  async function runClone() {
+    if (!cloneUrl.trim() || cloneBusy) return;
+    cloneBusy = true;
+    cloneError = null;
+    try {
+      const target = await api.cloneRepository(cloneUrl.trim(), cloneParent);
+      showClone = false;
+      cloneUrl = '';
+      await loadWorkspace(target);
+    } catch (e) {
+      cloneError = String(e);
+    } finally {
+      cloneBusy = false;
+    }
+  }
 
   function goToTab(tab: 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory') {
     activeTab = tab;
@@ -209,7 +237,32 @@
         placeholder="Workspace path..."
       />
       <button class="btn-load" onclick={() => loadWorkspace(workspacePath)}>Open</button>
+      <button class="btn-load" onclick={openCloneCard} title="Clone a git repository">Clone</button>
     </div>
+
+    {#if showClone}
+      <div class="clone-card">
+        <label class="clone-label" for="clone-url">Repository URL</label>
+        <input
+          id="clone-url"
+          type="text"
+          bind:value={cloneUrl}
+          placeholder="https://github.com/owner/repo.git"
+          onkeydown={(e) => e.key === 'Enter' && runClone()}
+        />
+        <label class="clone-label" for="clone-parent">Clone into</label>
+        <input id="clone-parent" type="text" bind:value={cloneParent} />
+        {#if cloneError}
+          <div class="clone-error">{cloneError}</div>
+        {/if}
+        <div class="clone-actions">
+          <button class="btn-load" onclick={() => (showClone = false)}>Cancel</button>
+          <button class="btn-load btn-clone-go" onclick={runClone} disabled={cloneBusy || !cloneUrl.trim()}>
+            {cloneBusy ? 'Cloning…' : 'Clone & Open'}
+          </button>
+        </div>
+      </div>
+    {/if}
 
     <!-- View / Tool Toggles -->
     <div class="header-tools">
@@ -504,6 +557,64 @@
     justify-content: space-between;
     padding: 0 14px;
     gap: 16px;
+    position: relative;
+  }
+
+  .clone-card {
+    position: absolute;
+    top: 44px;
+    left: 14px;
+    width: 420px;
+    max-width: calc(100vw - 28px);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-raised), 0 12px 32px rgba(0, 0, 0, 0.45);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    z-index: 100;
+  }
+
+  .clone-label {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .clone-card input {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .clone-error {
+    margin-top: 4px;
+    padding: 6px 8px;
+    background: var(--accent-faint);
+    border-radius: 4px;
+    color: var(--red);
+    font-size: 11px;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .clone-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .btn-clone-go {
+    background: var(--accent);
+    color: white;
+    border-color: transparent;
+  }
+
+  .btn-clone-go:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .brand {

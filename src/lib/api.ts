@@ -40,6 +40,9 @@ export const api = {
   createEntry: (path: string, isDir: boolean): Promise<void> =>
     invoke('create_file_or_dir', { path, isDir }),
 
+  cloneRepository: (url: string, parentDir: string): Promise<string> =>
+    invoke('clone_repository', { url, parentDir }),
+
   deleteEntry: (path: string): Promise<void> =>
     invoke('delete_entry', { path }),
 

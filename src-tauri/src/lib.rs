@@ -43,6 +43,7 @@ pub fn run() {
             workspace::write_file_content,
             workspace::create_file_or_dir,
             workspace::delete_entry,
+            workspace::clone_repository,
             // System commands (reveal + notifications)
             system::reveal_in_file_manager,
             system::show_system_notification,
