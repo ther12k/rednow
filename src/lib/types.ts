@@ -49,6 +49,11 @@ export interface GhPr {
   url: string;
 }
 
+export interface GhPublishResult {
+  repo: GhRepo;
+  branch: string;
+}
+
 export interface WorktreeInfo {
   path: string;
   head: string;

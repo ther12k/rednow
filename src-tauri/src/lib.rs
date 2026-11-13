@@ -55,6 +55,7 @@ pub fn run() {
             github::gh_status,
             github::gh_repo_view,
             github::gh_list_prs,
+            github::gh_publish_repo,
             // Git status watching
             git::watch_git_status,
             git::unwatch_git_status,

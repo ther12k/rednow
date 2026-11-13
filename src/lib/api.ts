@@ -8,6 +8,7 @@ import type {
   GhInfo,
   GhRepo,
   GhPr,
+  GhPublishResult,
   WorktreeInfo,
   CreateWorktreeResult,
   DevServerConfig,
@@ -72,6 +73,14 @@ export const api = {
 
   ghListPrs: (repoPath: string, limit?: number): Promise<GhPr[]> =>
     invoke('gh_list_prs', { repoPath, limit }),
+
+  ghPublishRepo: (
+    repoPath: string,
+    name: string,
+    visibility: string,
+    description: string
+  ): Promise<GhPublishResult> =>
+    invoke('gh_publish_repo', { repoPath, name, visibility, description }),
 
   // System
   revealInFileManager: (path: string): Promise<void> =>

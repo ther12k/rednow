@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { api } from '../lib/api';
-  import type { GitStatus, GitBranch, GitCommit, GhInfo, GhRepo, GhPr } from '../lib/types';
+  import type { GitStatus, GitBranch, GitCommit, GhInfo, GhRepo, GhPr, GhPublishResult } from '../lib/types';
 
   let {
     workspacePath = '',
@@ -18,6 +18,13 @@
   let ghRepo = $state<GhRepo | null>(null);
   let ghPrs = $state<GhPr[]>([]);
   let ghPrsError = $state(false);
+  let showPublish = $state(false);
+  let publishName = $state('');
+  let publishVisibility = $state<'private' | 'public'>('private');
+  let publishDesc = $state('');
+  let publishBusy = $state(false);
+  let publishError = $state<string | null>(null);
+  let justPublished = $state<GhPublishResult | null>(null);
   let activeDiff = $state<string | null>(null);
   let selectedFile = $state<string | null>(null);
   let loading = $state(false);
@@ -85,6 +92,38 @@
       activeDiff = await api.getGitDiff(workspacePath, filePath);
     } catch (e) {
       activeDiff = `Error loading diff: ${e}`;
+    }
+  }
+
+  function openPublishCard() {
+    showPublish = true;
+    publishError = null;
+    // Default to the folder name, sanitized to gh's allowed charset
+    publishName = (workspacePath.split('/').pop() || 'repo')
+      .replace(/[^a-zA-Z0-9._-]/g, '-')
+      .slice(0, 100);
+  }
+
+  async function publish() {
+    const confirmed = confirm(
+      `Create a ${publishVisibility} GitHub repository '${publishName}' and push branch '${gitStatus?.branch}'?`
+    );
+    if (!confirmed) return;
+    publishBusy = true;
+    publishError = null;
+    try {
+      justPublished = await api.ghPublishRepo(
+        workspacePath,
+        publishName,
+        publishVisibility,
+        publishDesc
+      );
+      showPublish = false;
+      await refresh();
+    } catch (e) {
+      publishError = String(e);
+    } finally {
+      publishBusy = false;
     }
   }
 
@@ -200,8 +239,47 @@
     </div>
   {:else if ghInfo?.authed}
     <div class="section">
-      <div class="changes-title">GITHUB</div>
-      <div class="gh-empty">No GitHub remote for this workspace</div>
+      <div class="changes-title">GITHUB · {ghInfo.user}</div>
+      {#if justPublished}
+        <div class="gh-published">
+          ✅ Published <strong>{justPublished.repo.name_with_owner}</strong>
+          (branch {justPublished.branch})
+          <a
+            class="pr-row gh-link"
+            href={justPublished.repo.url}
+            onclick={(e) => {
+              e.preventDefault();
+              api.openExternalUrl(justPublished!.repo.url).catch(console.error);
+            }}
+          >Open on GitHub ↗</a>
+        </div>
+      {:else if showPublish}
+        <div class="publish-card">
+          <label class="field-label" for="pub-name">Repository name</label>
+          <input id="pub-name" type="text" bind:value={publishName} />
+          <label class="field-label" for="pub-vis">Visibility</label>
+          <select id="pub-vis" bind:value={publishVisibility}>
+            <option value="private">Private</option>
+            <option value="public">Public</option>
+          </select>
+          <label class="field-label" for="pub-desc">Description (optional)</label>
+          <input id="pub-desc" type="text" bind:value={publishDesc} />
+          {#if publishError}
+            <div class="gh-error">{publishError}</div>
+          {/if}
+          <div class="pub-actions">
+            <button class="btn-cancel" onclick={() => (showPublish = false)}>Cancel</button>
+            <button class="btn-publish" onclick={publish} disabled={publishBusy || !publishName.trim()}>
+              {publishBusy ? 'Publishing…' : `Create & push ${gitStatus?.branch}`}
+            </button>
+          </div>
+        </div>
+      {:else}
+        <div class="gh-empty">
+          No GitHub remote for this workspace.
+          <button class="btn-linklike" onclick={openPublishCard}>Publish to GitHub…</button>
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -349,6 +427,85 @@
     padding: 3px 8px 6px;
     font-size: 12px;
     color: var(--text-faint);
+    line-height: 1.5;
+  }
+
+  .gh-published {
+    padding: 3px 8px 6px;
+    font-size: 12px;
+    color: var(--text-main);
+    line-height: 1.6;
+  }
+
+  .gh-link {
+    display: inline;
+    padding: 0;
+    color: var(--accent);
+  }
+
+  .publish-card {
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .field-label {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .publish-card input,
+  .publish-card select {
+    padding: 3px 8px;
+    font-size: 12px;
+  }
+
+  .gh-error {
+    margin-top: 4px;
+    padding: 6px 8px;
+    background: var(--accent-faint);
+    border-radius: 4px;
+    color: var(--red);
+    font-size: 11px;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .pub-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .btn-cancel {
+    padding: 3px 10px;
+    border-radius: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .btn-publish {
+    padding: 3px 12px;
+    background: var(--green);
+    color: white;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .btn-publish:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .btn-linklike {
+    color: var(--accent);
+    font-size: 12px;
+    padding: 0;
+    text-decoration: underline;
   }
 
   .changes-list {
