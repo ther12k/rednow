@@ -363,7 +363,7 @@ pub struct PreviewCaptureEvent {
 /// the previewed URL (screenshot at 1440/390, measured layout, tokens, a11y
 /// tree) into `<workspace>/.rednow/captures/<ts>/`. Drives one craft-anything
 /// MCP session over stdio — the web tools are session-scoped, so the stateless
-/// CLI cannot hold the page open (see docs/re-wonder/FINDINGS.md).
+/// CLI cannot hold the page open.
 #[tauri::command]
 pub fn preview_capture(
     app: AppHandle,

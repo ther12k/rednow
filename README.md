@@ -89,8 +89,6 @@ automated end-to-end tests.
 ## Documentation
 
 - [`REDNOW_PLAN.md`](REDNOW_PLAN.md) — architecture decision record and scope.
-- [`docs/re-wonder/FINDINGS.md`](docs/re-wonder/FINDINGS.md) — reverse-engineering evidence.
-- [`docs/re-wonder/PARITY.md`](docs/re-wonder/PARITY.md) — capability inventory and open gaps.
 
 ## License
 

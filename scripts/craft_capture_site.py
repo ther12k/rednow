@@ -115,7 +115,8 @@ def main():
 
     t1 = time.time()
     import pathlib
-    out_dir = str(pathlib.Path(f"docs/re-wonder/capture-{int(time.time())}").resolve())
+    # Keep captures out of the repository; they are local research artifacts.
+    out_dir = str(pathlib.Path(f".rednow/captures/capture-{int(time.time())}").resolve())
     rid = send("tools/call", {"name": "web_site_capture", "arguments": {"output_directory": out_dir}})
     results["web_site_capture"] = wait_response(rid, 200)
     print(f"web_site_capture took {time.time()-t1:.1f}s", file=sys.stderr)

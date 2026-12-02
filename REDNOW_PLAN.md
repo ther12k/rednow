@@ -329,12 +329,11 @@ The Rust project/runtime/storage/policy core is the primary reusable investment 
 
 ### Selected Wonder evidence behind corrections
 
-These are local static-research artifacts, not product implementation code:
+The observations behind this plan came from local static study of a Wonder build
+the author owns, plus its public marketing site. That research material is kept
+outside this repository and is not published here.
 
-- `/tmp/re/wonder/asar/dist-electron/main.js:9`: production hosted app URL and environment selector `bs()`.
-- `/tmp/re/wonder/asar/dist-electron/main.js:15`: `Q_e` accepts different conversation-home kinds.
-- `/tmp/re/wonder/asar/dist-electron/main.js:286`: supplied Codex binary launched with `app-server`.
-- `/tmp/re/wonder/asar/dist-electron/main.js:3534`: default `filesToCopy:[]` and `secretFilesAnswered:!1`.
-- `/tmp/re/wonder/asar/dist-electron/main.js:3541`: selected/admitted secret-file copying and remembered settings.
-
-**Confidence labels:** repository and document observations are static evidence; architecture and resource policies are recommendations; performance outcomes and cross-platform acceptance remain untested. The local workspace now contains this plan only, not an implemented Rednow application. No changes were made to the Velqu repository.
+Architecture and resource policies below are recommendations. Performance
+outcomes and cross-platform acceptance remain untested. The local workspace now
+contains this plan only, not an implemented Rednow application. No changes were
+made to the Velqu repository.
