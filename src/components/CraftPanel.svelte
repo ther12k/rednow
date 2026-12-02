@@ -16,12 +16,11 @@
 
   let targetUrl = $state('');
 
-  // Preset study targets (Wonder reverse-engineering)
+  // Preset study targets (Wonder reverse-engineering). Local installer and
+  // archive paths are per-machine; only the public URLs are hardcoded.
   const WONDER_TARGETS = [
     { label: 'wonder.design', value: 'https://wonder.design/' },
     { label: 'app.wonder.so', value: 'https://app.wonder.so/' },
-    { label: 'Wonder installer', value: '/home/rizky/Downloads/Wonder Setup 0.2.237 - x64.exe' },
-    { label: 'app.asar', value: '/tmp/re/wonder/extracted/resources/app.asar' },
   ];
   let rebuildRequest = $state('Recreate this website');
   let customTool = $state('core_target_triage');

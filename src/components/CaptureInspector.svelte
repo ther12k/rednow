@@ -51,6 +51,97 @@
     outline: OutlineEntry[];
   }
 
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  }
+
+  function isNumber(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value);
+  }
+
+  function isArrayOf<T>(value: unknown, isItem: (item: unknown) => item is T): value is T[] {
+    return Array.isArray(value) && value.every(isItem);
+  }
+
+  function isNumberRecord(value: unknown): value is Record<string, number> {
+    return isRecord(value) && Object.values(value).every(isNumber);
+  }
+
+  function isFreqItem(value: unknown): value is FreqItem {
+    return (
+      isRecord(value) &&
+      isNumber(value.count) &&
+      typeof value.value === 'string'
+    );
+  }
+
+  function isLayoutBlock(value: unknown): value is LayoutBlock {
+    return (
+      isRecord(value) &&
+      typeof value.tag === 'string' &&
+      isNumber(value.w) &&
+      isNumber(value.h) &&
+      isNumber(value.y) &&
+      isNumber(value.per_row) &&
+      (value.pad === undefined || isArrayOf(value.pad, isNumber))
+    );
+  }
+
+  function isLayoutWidth(value: unknown): value is LayoutWidth {
+    return (
+      isRecord(value) &&
+      isNumber(value.width) &&
+      isNumber(value.page_w) &&
+      isNumber(value.page_h) &&
+      isArrayOf(value.blocks, isLayoutBlock)
+    );
+  }
+
+  function isOutlineEntry(value: unknown): value is OutlineEntry {
+    if (!isRecord(value) || !isRecord(value.box)) return false;
+    return (
+      typeof value.tag === 'string' &&
+      isNumber(value.depth) &&
+      typeof value.color === 'string' &&
+      typeof value.font === 'string' &&
+      (value.text === undefined || typeof value.text === 'string') &&
+      isNumber(value.box.x) &&
+      isNumber(value.box.y) &&
+      isNumber(value.box.w) &&
+      isNumber(value.box.h)
+    );
+  }
+
+  function isCaptureJson(value: unknown): value is CaptureJson {
+    if (
+      !isRecord(value) ||
+      !isRecord(value.viewport) ||
+      !isRecord(value.a11y)
+    ) {
+      return false;
+    }
+    const a11y = value.a11y;
+
+    return (
+      typeof value.title === 'string' &&
+      typeof value.url === 'string' &&
+      isNumber(value.viewport.w) &&
+      isNumber(value.viewport.h) &&
+      isRecord(value.design) &&
+      Object.values(value.design).every((items) => isArrayOf(items, isFreqItem)) &&
+      isArrayOf(value.layouts, isLayoutWidth) &&
+      isNumber(a11y.images_without_alt) &&
+      isNumberRecord(a11y.landmarks) &&
+      typeof a11y.lang === 'string' &&
+      isNumber(a11y.unnamed_controls) &&
+      (a11y.unnamed_examples === undefined || isArrayOf(a11y.unnamed_examples, (item): item is string => typeof item === 'string')) &&
+      isArrayOf(value.headings, (heading): heading is { level: number; text: string } =>
+        isRecord(heading) && isNumber(heading.level) && typeof heading.text === 'string'
+      ) &&
+      isArrayOf(value.outline, isOutlineEntry)
+    );
+  }
+
   type Tab = 'overview' | 'tokens' | 'structure' | 'outline';
 
   let data = $state<CaptureJson | null>(null);
@@ -72,21 +163,33 @@
 
   $effect(() => {
     const dir = captureDir;
-    if (!dir) {
-      data = null;
-      return;
-    }
-    tab = 'overview';
-    outlineLimit = 80;
+    let isCurrent = true;
+
+    data = null;
     error = null;
-    api
-      .readFile(`${dir.replace(/\/$/, '')}/capture.json`)
-      .then((raw) => {
-        data = JSON.parse(raw) as CaptureJson;
-      })
-      .catch((e) => {
-        error = `Couldn't read capture.json: ${e}`;
-      });
+
+    if (dir) {
+      tab = 'overview';
+      outlineLimit = 80;
+      api
+        .readFile(`${dir.replace(/\/$/, '')}/capture.json`)
+        .then((raw) => {
+          if (!isCurrent) return;
+          const parsed: unknown = JSON.parse(raw);
+          if (!isCaptureJson(parsed)) {
+            throw new Error('capture.json has an invalid format');
+          }
+          data = parsed;
+        })
+        .catch((e) => {
+          if (!isCurrent) return;
+          error = `Couldn't read capture.json: ${e}`;
+        });
+    }
+
+    return () => {
+      isCurrent = false;
+    };
   });
 
   function counts(list: FreqItem[] | undefined, n = 8): FreqItem[] {

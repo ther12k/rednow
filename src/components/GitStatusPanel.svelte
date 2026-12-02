@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import type { GitStatus, GitBranch, GitCommit, GhInfo, GhRepo, GhPr, GhPublishResult } from '../lib/types';
 
@@ -29,48 +29,91 @@
   let selectedFile = $state<string | null>(null);
   let loading = $state(false);
 
+  let refreshRequest = 0;
+
   export async function refresh() {
-    if (!workspacePath) return;
-    loading = true;
-    try {
-      gitStatus = await api.getGitStatus(workspacePath);
-      [branches, commits, ghInfo, ghRepo] = await Promise.all([
-        api.gitListBranches(workspacePath).catch(() => []),
-        api.gitGetLog(workspacePath, 10).catch(() => []),
-        api.ghStatus().catch(() => null),
-        api.ghRepoView(workspacePath).catch(() => null),
-      ]);
+    const repoPath = workspacePath;
+    const request = ++refreshRequest;
+    if (!repoPath) {
+      loading = false;
+      gitStatus = null;
+      branches = [];
+      commits = [];
+      ghInfo = null;
+      ghRepo = null;
       ghPrs = [];
       ghPrsError = false;
-      if (ghRepo) {
+      return;
+    }
+    loading = true;
+    gitStatus = null;
+    branches = [];
+    commits = [];
+    ghInfo = null;
+    ghRepo = null;
+    ghPrs = [];
+    ghPrsError = false;
+
+    try {
+      const status = await api.getGitStatus(repoPath);
+      const [nextBranches, nextCommits, nextGhInfo, nextGhRepo] = await Promise.all([
+        api.gitListBranches(repoPath).catch(() => []),
+        api.gitGetLog(repoPath, 10).catch(() => []),
+        api.ghStatus().catch(() => null),
+        api.ghRepoView(repoPath).catch(() => null),
+      ]);
+      if (request !== refreshRequest || repoPath !== workspacePath) return;
+
+      gitStatus = status;
+      branches = nextBranches;
+      commits = nextCommits;
+      ghInfo = nextGhInfo;
+      ghRepo = nextGhRepo;
+
+      if (nextGhRepo) {
         try {
-          ghPrs = await api.ghListPrs(workspacePath, 15);
+          const nextPrs = await api.ghListPrs(repoPath, 15);
+          if (request !== refreshRequest || repoPath !== workspacePath) return;
+          ghPrs = nextPrs;
         } catch {
-          ghPrsError = true;
+          if (request === refreshRequest && repoPath === workspacePath) ghPrsError = true;
         }
       }
     } catch (e) {
-      console.error('Failed to get git status:', e);
+      if (request === refreshRequest && repoPath === workspacePath) {
+        console.error('Failed to get git status:', e);
+      }
     } finally {
-      loading = false;
+      if (request === refreshRequest && repoPath === workspacePath) loading = false;
     }
   }
 
   let unlistenGitChanged: (() => void) | null = null;
 
-  onMount(async () => {
-    refresh();
+  onMount(() => {
+    let active = true;
+    void refresh();
 
-    // Live status: refresh whenever the watched repo's status digest changes
-    unlistenGitChanged = await api.onGitChanged((payload) => {
-      if (payload.repo_path === workspacePath) {
-        refresh();
-      }
+    // Live status: refresh whenever the watched repo's status digest changes.
+    // Unsubscribe immediately if the panel closes while the async listener is registering.
+    void api.onGitChanged((payload) => {
+      if (active && payload.repo_path === workspacePath) void refresh();
+    }).then((unlisten) => {
+      if (active) unlistenGitChanged = unlisten;
+      else unlisten();
+    }).catch((error) => {
+      if (active) console.error('Failed to subscribe to Git status changes:', error);
     });
-  });
 
-  onDestroy(() => {
-    if (unlistenGitChanged) unlistenGitChanged();
+    return () => {
+      active = false;
+      refreshRequest++;
+      // Leaving the panel invalidates any in-flight publish preparation.
+      publishGeneration++;
+      publishBusy = false;
+      unlistenGitChanged?.();
+      unlistenGitChanged = null;
+    };
   });
 
   $effect(() => {
@@ -104,26 +147,58 @@
       .slice(0, 100);
   }
 
+  // Invalidated by Cancel, tab close, or a workspace switch. A stale
+  // preparation result must not open a confirmation the user already left.
+  let publishGeneration = 0;
+
+  function cancelPublishPrep() {
+    publishGeneration++;
+    publishBusy = false;
+    showPublish = false;
+    publishError = null;
+  }
+
   async function publish() {
-    const confirmed = confirm(
-      `Create a ${publishVisibility} GitHub repository '${publishName}' and push branch '${gitStatus?.branch}'?`
-    );
-    if (!confirmed) return;
+    if (publishBusy) return;
+    const generation = ++publishGeneration;
     publishBusy = true;
     publishError = null;
     try {
+      const repoPath = workspacePath;
+      const [status, history] = await Promise.all([
+        api.getGitStatus(repoPath),
+        api.gitGetLog(repoPath, 1),
+      ]);
+      if (generation !== publishGeneration || repoPath !== workspacePath) {
+        return;
+      }
+      const expectedBranch = status.branch;
+      const expectedOid = history[0]?.hash;
+      if (!expectedOid || expectedBranch === 'HEAD' || expectedBranch === 'detached') {
+        publishError = 'Refresh Git status and check out a branch before publishing.';
+        return;
+      }
+
+      const confirmed = confirm(
+        `Create a ${publishVisibility} GitHub repository '${publishName}' from '${repoPath}' and push branch '${expectedBranch}' at ${expectedOid.slice(0, 12)}?`
+      );
+      if (!confirmed || generation !== publishGeneration) return;
+
       justPublished = await api.ghPublishRepo(
-        workspacePath,
+        repoPath,
         publishName,
         publishVisibility,
-        publishDesc
+        publishDesc,
+        expectedBranch,
+        expectedOid
       );
+      if (generation !== publishGeneration) return;
       showPublish = false;
       await refresh();
     } catch (e) {
-      publishError = String(e);
+      if (generation === publishGeneration) publishError = String(e);
     } finally {
-      publishBusy = false;
+      if (generation === publishGeneration) publishBusy = false;
     }
   }
 
@@ -268,7 +343,7 @@
             <div class="gh-error">{publishError}</div>
           {/if}
           <div class="pub-actions">
-            <button class="btn-cancel" onclick={() => (showPublish = false)}>Cancel</button>
+            <button class="btn-cancel" onclick={cancelPublishPrep}>Cancel</button>
             <button class="btn-publish" onclick={publish} disabled={publishBusy || !publishName.trim()}>
               {publishBusy ? 'Publishing…' : `Create & push ${gitStatus?.branch}`}
             </button>

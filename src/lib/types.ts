@@ -103,6 +103,7 @@ export interface AgentModelInfo {
 export interface AgentApprovalRequest {
   run_id: string;
   request_id: string;
+  workspace: string;
   tool_name: string;
   description: string;
   details: string;
@@ -169,6 +170,7 @@ export interface PreviewCaptureEvent {
   stage: 'running' | 'done' | 'error';
   message: string;
   directory: string | null;
+  workspace: string;
 }
 
 // Command palette (Wonder: setCommandSurface / onCommandSurface)

@@ -34,6 +34,7 @@
   let currentRunId = $state<string | null>(null);
 
   let pendingApproval = $state<AgentApprovalRequest | null>(null);
+  let approvalNotice = $state<string | null>(null);
   let planSteps = $state<{ id: string; label: string; state: string }[]>([]);
 
   let unlistenStream: (() => void) | null = null;
@@ -160,7 +161,7 @@
 
     // Subscribe to interactive approval requests
     unlistenApproval = await api.onApprovalRequest((request) => {
-      if (request.run_id === currentRunId) {
+      if (request.run_id === currentRunId && request.workspace) {
         pendingApproval = request;
         scrollToBottom();
       }
@@ -279,14 +280,20 @@
   }
 
   async function respondToApproval(allowed: boolean, remember: boolean) {
-    if (!pendingApproval) return;
-    const reqId = pendingApproval.request_id;
-    const kind = pendingApproval.kind;
+    const request = pendingApproval;
+    if (!request) return;
+    // Settle the visible request before invoking the backend. The backend uses
+    // its stored request metadata (including workspace and kind) for policy writes.
     pendingApproval = null;
     try {
-      await api.respondApproval(reqId, allowed, remember, workspacePath, kind);
+      await api.respondApproval(request.request_id, allowed, remember);
     } catch (e) {
-      console.error('Failed to respond to approval:', e);
+      // The one-time decision may already be applied while remembering it
+      // failed. Say so; do not reopen a settled request.
+      approvalNotice =
+        remember && allowed
+          ? `This action was allowed once, but the "always" policy could not be saved: ${e}. You will be asked again next time.`
+          : `The approval response could not be delivered: ${e}. The agent may still be waiting.`;
     }
   }
 
@@ -394,6 +401,13 @@
     {/if}
 
     <!-- Interactive Approval Card -->
+    {#if approvalNotice}
+      <div class="approval-notice" role="alert">
+        {approvalNotice}
+        <button class="btn-reveal" onclick={() => (approvalNotice = null)}>✕</button>
+      </div>
+    {/if}
+
     {#if pendingApproval}
       <div class="approval-card">
         <div class="approval-header">
@@ -402,6 +416,7 @@
           <span class="kind-badge">{pendingApproval.kind}</span>
         </div>
         <div class="approval-desc">{pendingApproval.description}</div>
+        <div class="approval-workspace">Requested for <code>{pendingApproval.workspace}</code></div>
         <div class="approval-details">{pendingApproval.details}</div>
         <div class="approval-buttons">
           <button class="btn-deny" onclick={() => respondToApproval(false, false)}>
@@ -612,6 +627,19 @@
     animation: fadeIn 0.2s ease;
   }
 
+  .approval-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--warning, #b7791f);
+    background: rgba(183, 121, 31, 0.12);
+    color: var(--text-main);
+    font-size: 12px;
+  }
+
   @keyframes fadeIn {
     from { opacity: 0; transform: translateY(4px); }
     to { opacity: 1; transform: translateY(0); }
@@ -628,6 +656,17 @@
 
   .approval-desc {
     font-size: 12px;
+    color: var(--text-main);
+  }
+
+  .approval-workspace {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .approval-workspace code {
+    font-family: var(--font-mono);
     color: var(--text-main);
   }
 

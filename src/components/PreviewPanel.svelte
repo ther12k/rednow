@@ -2,8 +2,9 @@
   import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '../lib/api';
   import type { DevServerConfig, PreviewCaptureEvent } from '../lib/types';
+  import type { UnlistenFn } from '@tauri-apps/api/event';
+  import { captureState } from '../lib/captureState.svelte';
   import CaptureInspector from './CaptureInspector.svelte';
-
   let {
     workspacePath = '',
     initialUrl = '',
@@ -24,31 +25,94 @@
   let history = $state<string[]>([]);
   let historyIndex = $state(-1);
 
-  let unlistenStatus: (() => void) | null = null;
-  let unlistenCapture: (() => void) | null = null;
-  let unlistenGit: (() => void) | null = null;
-  let captureState = $state<PreviewCaptureEvent | null>(null);
+  let unlistenStatus: UnlistenFn | null = null;
+  let unlistenCapture: UnlistenFn | null = null;
+  let unlistenGit: UnlistenFn | null = null;
   let inspectDir = $state('');
   let mode = $state<'page' | 'inspect'>('page');
   let autoReload = $state(true);
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  let configRequestId = 0;
+  let observedWorkspace = $state<string | null>(null);
+  // WebKitGTK cannot reliably distinguish iframe-originated Tauri IPC from
+  // the privileged app window. Keep arbitrary pages external on Linux.
+  const inlinePreviewAllowed = !navigator.userAgent.toLowerCase().includes('linux');
 
-  // Wonder parity: previewAutoReload — reload local previews when the
-  // workspace's files change (git watcher events, debounced).
-  function scheduleAutoReload() {
-    if (!autoReload || !currentUrl || mode !== 'page') return;
-    if (!/^https?:\/\/(localhost|127\.0\.0\.1)/.test(currentUrl)) return;
+  function isReloadableLocalUrl(value: string): boolean {
+    try {
+      const parsed = new URL(value);
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname.toLowerCase())
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function clearReloadTimer() {
     if (reloadTimer) clearTimeout(reloadTimer);
+    reloadTimer = null;
+  }
+
+  // Reload only for an exact loopback origin over HTTP(S). Re-check every
+  // relevant value when the debounced callback fires, not just when scheduled.
+  function scheduleAutoReload() {
+    if (
+      !inlinePreviewAllowed ||
+      !autoReload ||
+      !currentUrl ||
+      urlInput.trim() !== currentUrl ||
+      mode !== 'page' ||
+      !isReloadableLocalUrl(currentUrl)
+    ) {
+      clearReloadTimer();
+      return;
+    }
+
+    clearReloadTimer();
+    const scheduledWorkspace = workspacePath;
+    const scheduledUrl = currentUrl;
+    const scheduledInput = urlInput.trim();
     reloadTimer = setTimeout(() => {
       reloadTimer = null;
+      if (
+        disposed ||
+        scheduledWorkspace !== workspacePath ||
+        scheduledUrl !== currentUrl ||
+        scheduledInput !== urlInput.trim() ||
+        !inlinePreviewAllowed ||
+        !autoReload ||
+        mode !== 'page' ||
+        !isReloadableLocalUrl(currentUrl)
+      ) {
+        return;
+      }
       iframeKey++;
     }, 800);
+  }
+
+  async function loadConfigs(path: string) {
+    const thisRequest = ++configRequestId;
+    configs = [];
+    if (!path) return;
+    try {
+      const result = await api.detectDevServers(path);
+      if (!disposed && thisRequest === configRequestId && path === workspacePath) {
+        configs = result;
+      }
+    } catch {
+      if (!disposed && thisRequest === configRequestId && path === workspacePath) {
+        configs = [];
+      }
+    }
   }
 
   function navigate(url: string, pushHistory = true) {
     const trimmed = url.trim();
     if (!trimmed) return;
-    const normalized = /^https?:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
     if (pushHistory) {
       history = [...history.slice(0, historyIndex + 1), normalized];
       historyIndex = history.length - 1;
@@ -81,35 +145,101 @@
     if (cfg) navigate(`http://localhost:${cfg.port}`);
   }
 
-  onMount(async () => {
-    try {
-      configs = await api.detectDevServers(workspacePath);
-    } catch {
-      /* no configs */
+  async function retainListener(
+    register: () => Promise<UnlistenFn>,
+    assign: (unlisten: UnlistenFn) => void
+  ): Promise<boolean> {
+    const unlisten = await register();
+    if (disposed) {
+      unlisten();
+      return false;
     }
+    assign(unlisten);
+    return true;
+  }
 
-    unlistenStatus = await api.onDevServerStatus((payload) => {
-      const next = new Set(runningIds);
-      if (payload.running) next.add(payload.id);
-      else next.delete(payload.id);
-      runningIds = next;
-    });
+  async function setupListeners() {
+    try {
+      if (!(await retainListener(
+        () => api.onDevServerStatus((payload) => {
+          if (disposed) return;
+          const next = new Set(runningIds);
+          if (payload.running) next.add(payload.id);
+          else next.delete(payload.id);
+          runningIds = next;
+        }),
+        (unlisten) => (unlistenStatus = unlisten)
+      ))) return;
 
-    unlistenCapture = await api.onPreviewCapture((payload) => {
-      captureState = payload;
-      if (payload.stage === 'done' && payload.directory) {
-        inspectDir = payload.directory;
-      }
-    });
+      // Capture events are tracked app-wide (App.svelte) so closing this pane
+      // mid-capture cannot orphan the result. Only mirror the artifact path
+      // locally when completion belongs to the workspace shown here.
+      if (!(await retainListener(
+        () => api.onPreviewCapture((payload) => {
+          if (disposed) return;
+          if (payload.workspace !== workspacePath) return;
+          if (payload.stage === 'done' && payload.directory) {
+            inspectDir = payload.directory;
+          }
+        }),
+        (unlisten) => (unlistenCapture = unlisten)
+      ))) return;
 
-    unlistenGit = await api.onGitChanged(() => scheduleAutoReload());
+      await retainListener(
+        () => api.onGitChanged((payload) => {
+          if (!disposed && payload.repo_path === workspacePath) scheduleAutoReload();
+        }),
+        (unlisten) => (unlistenGit = unlisten)
+      );
+    } catch (e) {
+      if (!disposed) console.error('Failed to subscribe to preview events:', e);
+    }
+  }
+
+  onMount(() => {
+    void setupListeners();
   });
 
   onDestroy(() => {
+    disposed = true;
+    configRequestId++;
+    clearReloadTimer();
     if (unlistenStatus) unlistenStatus();
     if (unlistenCapture) unlistenCapture();
     if (unlistenGit) unlistenGit();
-    if (reloadTimer) clearTimeout(reloadTimer);
+  });
+
+  $effect.pre(() => {
+    const path = workspacePath;
+    const enabled = autoReload;
+    const url = currentUrl;
+    const input = urlInput.trim();
+    const currentMode = mode;
+
+    if (path !== observedWorkspace) {
+      observedWorkspace = path;
+      clearReloadTimer();
+      // Restore the capture result only for the workspace that owns it.
+      inspectDir =
+        captureState.lastEvent?.workspace === path &&
+        captureState.lastEvent.stage === 'done' &&
+        captureState.lastEvent.directory
+          ? captureState.lastEvent.directory
+          : '';
+      mode = 'page';
+      runningIds = new Set();
+      void loadConfigs(path);
+    }
+
+    if (
+      !enabled ||
+      !url ||
+      input !== url ||
+      currentMode !== 'page' ||
+      !isReloadableLocalUrl(url)
+    ) {
+      clearReloadTimer();
+    }
   });
 
   // Keep our own ref on the repo watcher so reloads work while any preview
@@ -163,15 +293,17 @@
       onkeydown={(e) => e.key === 'Enter' && navigate(urlInput)}
     />
 
-    <div class="viewport-presets">
-      {#each [['full', '🖥'], [1440, '1440'], [390, '📱']] as [mode, label]}
-        <button
-          class:preset-active={viewport === mode}
-          onclick={() => (viewport = mode as typeof viewport)}
-          title={mode === 'full' ? 'Full width' : `${mode}px viewport`}
-        >{label}</button>
-      {/each}
-    </div>
+    {#if inlinePreviewAllowed}
+      <div class="viewport-presets">
+        {#each [['full', '🖥'], [1440, '1440'], [390, '📱']] as [mode, label]}
+          <button
+            class:preset-active={viewport === mode}
+            onclick={() => (viewport = mode as typeof viewport)}
+            title={mode === 'full' ? 'Full width' : `${mode}px viewport`}
+          >{label}</button>
+        {/each}
+      </div>
+    {/if}
 
     <button
       class="btn-external"
@@ -180,34 +312,57 @@
       title="Open in system browser"
     >↗</button>
 
-    <button
-      class="btn-external btn-capture"
-      onclick={() => (autoReload = !autoReload)}
-      class:preset-active={autoReload}
-      title={autoReload ? 'Auto-reload on file changes: ON' : 'Auto-reload on file changes: OFF'}
-    >↻</button>
+    {#if inlinePreviewAllowed}
+      <button
+        class="btn-external btn-capture"
+        onclick={() => (autoReload = !autoReload)}
+        class:preset-active={autoReload}
+        title={autoReload ? 'Auto-reload on file changes: ON' : 'Auto-reload on file changes: OFF'}
+      >↻</button>
+    {/if}
 
     <button
       class="btn-external btn-capture"
       onclick={() => {
-        if (!currentUrl || captureState?.stage === 'running') return;
-        captureState = { stage: 'running', message: 'Starting capture…', directory: null };
-        api.previewCapture(currentUrl, workspacePath).catch((e) => {
-          captureState = { stage: 'error', message: String(e), directory: null };
+        const targetWorkspace = workspacePath;
+        const targetUrl = currentUrl;
+        if (!targetUrl || !targetWorkspace || captureState.requestWorkspace) return;
+        captureState.requestWorkspace = targetWorkspace;
+        captureState.lastEvent = {
+          stage: 'running',
+          message: 'Starting capture…',
+          directory: null,
+          workspace: targetWorkspace,
+        };
+        api.previewCapture(targetUrl, targetWorkspace).catch((e) => {
+          if (captureState.requestWorkspace !== targetWorkspace) return;
+          captureState.requestWorkspace = null;
+          if (workspacePath === targetWorkspace) {
+            captureState.lastEvent = {
+              stage: 'error',
+              message: String(e),
+              directory: null,
+              workspace: targetWorkspace,
+            };
+          }
         });
       }}
-      disabled={!currentUrl || captureState?.stage === 'running'}
-      title="Capture this page (clean-room: screenshots, layout, tokens)"
+      disabled={!currentUrl || !workspacePath || captureState.requestWorkspace !== null}
+      title={captureState.requestWorkspace && captureState.requestWorkspace !== workspacePath
+        ? 'A capture is still running for another workspace'
+        : 'Capture this page (clean-room: screenshots, layout, tokens)'}
+      aria-label="Capture this page"
     >📸</button>
   </div>
 
-  {#if captureState}
-    <div class="capture-status" class:error={captureState.stage === 'error'}>
+  {#if captureState.lastEvent && captureState.lastEvent.workspace === workspacePath}
+    {@const status = captureState.lastEvent}
+    <div class="capture-status" class:error={status.stage === 'error'}>
       <span class="capture-msg">
-        {captureState.stage === 'running' ? '⏳ ' : captureState.stage === 'done' ? '✅ ' : '⚠️ '}
-        {captureState.message}
+        {status.stage === 'running' ? '⏳ ' : status.stage === 'done' ? '✅ ' : '⚠️ '}
+        {status.message}
       </span>
-      {#if captureState.directory}
+      {#if status.directory}
         <button
           class="btn-reveal"
           onclick={() => {
@@ -220,15 +375,14 @@
         <button
           class="btn-reveal"
           onclick={() => {
-            const dir = captureState?.directory;
-            if (dir) api.revealInFileManager(dir).catch(console.error);
+            if (status.directory) api.revealInFileManager(status.directory).catch(console.error);
           }}
         >
           Reveal
         </button>
         <button
           class="btn-reveal"
-          onclick={() => captureState = null}
+          onclick={() => (captureState.lastEvent = null)}
         >
           ✕
         </button>
@@ -246,6 +400,20 @@
         <div class="inspect-body">
           <CaptureInspector captureDir={inspectDir} />
         </div>
+      </div>
+    {:else if currentUrl && !inlinePreviewAllowed}
+      <div class="preview-empty">
+        <div class="empty-icon">↗</div>
+        <p>
+          Embedded preview is disabled on Linux to keep project pages isolated from Rednow's
+          native commands.
+        </p>
+        <button
+          class="btn-open-external"
+          onclick={() => currentUrl && api.openExternalUrl(currentUrl).catch(console.error)}
+        >
+          Open in system browser ↗
+        </button>
       </div>
     {:else if currentUrl}
       {#key iframeKey}
@@ -270,11 +438,21 @@
 
   .preview-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
     padding: 4px 8px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-subtle);
+  }
+
+  /* Actions must stay reachable at the 320 px pane minimum; wrapping the
+     toolbar is preferable to clipping the only external-open control. */
+  .preview-toolbar > button,
+  .preview-toolbar > .nav-buttons,
+  .preview-toolbar > .viewport-presets,
+  .preview-toolbar > .btn-external {
+    flex-shrink: 0;
   }
 
   .nav-buttons {
@@ -316,11 +494,16 @@
   }
 
   .url-input {
-    flex: 1;
+    flex: 1 1 120px;
     min-width: 80px;
     padding: 3px 8px;
     font-size: 12px;
     font-family: var(--font-mono);
+  }
+
+  .server-select {
+    flex: 0 1 110px;
+    min-width: 80px;
   }
 
   .viewport-presets {
@@ -439,5 +622,26 @@
   .empty-icon {
     font-size: 30px;
     opacity: 0.5;
+  }
+
+  /* Linux fallback: the primary action must not depend on toolbar width. */
+  .btn-open-external {
+    margin-top: 4px;
+    padding: 6px 14px;
+    font-size: 12.5px;
+    border-radius: 5px;
+    color: var(--text-main);
+    background: var(--bg-hover);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .btn-open-external:hover {
+    background: var(--bg-surface);
+    border-color: var(--text-faint);
+  }
+
+  .preview-empty p {
+    max-width: 280px;
+    margin: 0;
   }
 </style>

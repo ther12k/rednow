@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy } from 'svelte';
   import { api } from '../lib/api';
   import type { MemoryNote } from '../lib/types';
 
@@ -11,84 +11,169 @@
 
   let notes = $state<MemoryNote[]>([]);
   let editing = $state<MemoryNote | null>(null);
+  let draftWorkspace = $state<string | null>(null);
   let isNew = $state(false);
   let editTitle = $state('');
   let editTags = $state('');
   let editContent = $state('');
   let statusMessage = $state<string | null>(null);
+  let loadError = $state<string | null>(null);
+  let isLoading = $state(false);
+  let requestId = 0;
+  let observedWorkspace = $state<string | null>(null);
+  let statusTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async function refresh() {
-    if (!workspacePath) return;
+  function clearEditor() {
+    editing = null;
+    draftWorkspace = null;
+    isNew = false;
+    editTitle = '';
+    editTags = '';
+    editContent = '';
+  }
+
+  function showStatus(message: string) {
+    statusMessage = message;
+    if (statusTimer) clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => {
+      statusMessage = null;
+      statusTimer = null;
+    }, 2500);
+  }
+
+  async function refresh(requestedWorkspace = workspacePath) {
+    const thisRequest = ++requestId;
+    if (!requestedWorkspace) {
+      notes = [];
+      isLoading = false;
+      loadError = null;
+      return;
+    }
+
+    isLoading = true;
+    loadError = null;
     try {
-      notes = await api.listMemoryNotes(workspacePath);
+      const result = await api.listMemoryNotes(requestedWorkspace);
+      if (thisRequest !== requestId || requestedWorkspace !== workspacePath) return;
+      notes = result.filter((note) => note.workspace === requestedWorkspace);
     } catch (e) {
+      if (thisRequest !== requestId || requestedWorkspace !== workspacePath) return;
       console.error('Failed to list memory notes:', e);
+      loadError = `Could not load workspace memory: ${e}`;
+      notes = [];
+    } finally {
+      if (thisRequest === requestId && requestedWorkspace === workspacePath) {
+        isLoading = false;
+      }
     }
   }
 
-  onMount(refresh);
-
-  $effect(() => {
-    if (workspacePath) {
-      editing = null;
-      refresh();
+  $effect.pre(() => {
+    const nextWorkspace = workspacePath;
+    if (nextWorkspace === observedWorkspace) return;
+    observedWorkspace = nextWorkspace;
+    requestId++;
+    notes = [];
+    clearEditor();
+    statusMessage = null;
+    loadError = null;
+    isLoading = Boolean(nextWorkspace);
+    if (statusTimer) {
+      clearTimeout(statusTimer);
+      statusTimer = null;
     }
+    if (nextWorkspace) void refresh(nextWorkspace);
+  });
+
+  onDestroy(() => {
+    requestId++;
+    if (statusTimer) clearTimeout(statusTimer);
   });
 
   function startNew() {
+    if (!workspacePath) return;
     isNew = true;
     editing = null;
+    draftWorkspace = workspacePath;
     editTitle = '';
     editTags = '';
     editContent = '';
   }
 
   function startEdit(note: MemoryNote) {
+    if (note.workspace !== workspacePath) return;
     isNew = false;
     editing = note;
+    draftWorkspace = note.workspace;
     editTitle = note.title;
     editTags = note.tags;
     editContent = note.content;
   }
 
   async function save() {
-    if (!editTitle.trim()) return;
+    const targetWorkspace = draftWorkspace;
+    const title = editTitle.trim();
+    const content = editContent;
+    const tags = editTags.trim();
+    const savedNoteId = isNew ? null : editing?.id ?? null;
+    if (!title || !targetWorkspace || targetWorkspace !== workspacePath) return;
+
     try {
       if (isNew) {
         await api.createMemoryNote(
           'note-' + Date.now(),
-          workspacePath,
-          editTitle.trim(),
-          editContent,
-          editTags.trim()
+          targetWorkspace,
+          title,
+          content,
+          tags
         );
-        statusMessage = `Saved '${editTitle.trim()}' — attached to future agent runs`;
-      } else if (editing) {
+      } else if (editing?.workspace === targetWorkspace) {
         await api.updateMemoryNote(
           editing.id,
-          editTitle.trim(),
-          editContent,
-          editTags.trim()
+          targetWorkspace,
+          title,
+          content,
+          tags
         );
-        statusMessage = `Saved '${editTitle.trim()}'`;
+      } else {
+        return;
       }
-      editing = null;
-      isNew = false;
-      await refresh();
-      setTimeout(() => (statusMessage = null), 2500);
+
+      if (targetWorkspace !== workspacePath) return;
+      showStatus(
+        isNew
+          ? `Saved '${title}' — attached to future agent runs`
+          : `Saved '${title}'`
+      );
+      // Only clear the editor if it still shows the draft that was submitted;
+      // a newer draft (or another note) must survive an in-flight save.
+      const currentNoteId = isNew ? null : editing?.id ?? null;
+      if (
+        draftWorkspace === targetWorkspace &&
+        editTitle.trim() === title &&
+        editContent === content &&
+        currentNoteId === savedNoteId
+      ) {
+        clearEditor();
+      }
+      await refresh(targetWorkspace);
     } catch (e) {
-      statusMessage = `Save failed: ${e}`;
+      if (targetWorkspace === workspacePath) showStatus(`Save failed: ${e}`);
     }
   }
 
   async function remove(note: MemoryNote) {
+    const targetWorkspace = note.workspace;
+    if (targetWorkspace !== workspacePath) return;
     if (!confirm(`Delete note '${note.title}'? This cannot be undone.`)) return;
+    if (targetWorkspace !== workspacePath) return;
     try {
-      await api.deleteMemoryNote(note.id);
-      if (editing?.id === note.id) editing = null;
-      await refresh();
+      await api.deleteMemoryNote(note.id, targetWorkspace);
+      if (targetWorkspace !== workspacePath) return;
+      if (editing?.id === note.id && editing.workspace === targetWorkspace) clearEditor();
+      await refresh(targetWorkspace);
     } catch (e) {
-      alert(`Delete failed: ${e}`);
+      if (targetWorkspace === workspacePath) alert(`Delete failed: ${e}`);
     }
   }
 
@@ -109,13 +194,16 @@
       <span class="title">WORKSPACE MEMORY</span>
     </div>
     <div class="header-actions">
-      <button class="btn-new" onclick={startNew}>+ Note</button>
-      <button class="btn-refresh" onclick={refresh} title="Refresh">🔄</button>
+      <button class="btn-new" onclick={startNew} disabled={!workspacePath}>+ Note</button>
+      <button class="btn-refresh" onclick={() => refresh()} disabled={isLoading} title="Refresh">🔄</button>
     </div>
   </div>
 
   {#if statusMessage}
-    <div class="status-banner">{statusMessage}</div>
+    <div class="status-banner" role="status" aria-live="polite">{statusMessage}</div>
+  {/if}
+  {#if loadError}
+    <div class="load-error" role="alert">{loadError}</div>
   {/if}
 
   {#if isNew || editing}
@@ -148,13 +236,21 @@
         <button class="btn-cancel" onclick={() => ((editing = null), (isNew = false))}>
           Cancel
         </button>
-        <button class="btn-save" onclick={save} disabled={!editTitle.trim()}>Save</button>
+        <button
+          class="btn-save"
+          onclick={save}
+          disabled={!editTitle.trim() || draftWorkspace !== workspacePath}
+        >Save</button>
       </div>
     </div>
   {/if}
 
   <div class="notes-list">
-    {#if notes.length === 0 && !isNew && !editing}
+    {#if isLoading && notes.length === 0}
+      <div class="empty-hint" role="status">Loading workspace memory…</div>
+    {:else if loadError}
+      <div class="empty-hint">Memory notes are unavailable until the connection recovers.</div>
+    {:else if notes.length === 0 && !isNew && !editing}
       <div class="empty-hint">
         No notes yet. Memory notes are injected into every agent run for this
         workspace — record conventions, decisions and gotchas once.
@@ -236,6 +332,14 @@
     color: var(--text-main);
     font-size: 11.5px;
     border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .load-error {
+    padding: 6px 12px;
+    color: var(--red);
+    font-size: 11.5px;
+    border-bottom: 1px solid var(--border-subtle);
+    overflow-wrap: anywhere;
   }
 
   .editor-card {

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct WorktreeInfo {
@@ -203,16 +203,14 @@ pub fn remove_worktree(
 /// Wonder parity: `wonderDesktop.revertWorktreeChanges` — discard uncommitted
 /// changes in a worktree. Without paths: hard reset + clean (full revert);
 /// with paths: per-path revert. Selections are literal (GIT_LITERAL_PATHSPECS)
-/// so a name like `file[1].txt` can never glob-match its neighbors, and
-/// `checkout HEAD --` restores both index and worktree so staged edits are
-/// discarded too. Untracked selections (checkout rejects them) fall through
-/// to `clean`.
+/// so a name like `file[1].txt` can never glob-match its neighbors. Tracked
+/// paths restore index and worktree; untracked paths are removed from disk.
 #[tauri::command]
 pub fn revert_worktree_changes(
     worktree_path: String,
     paths: Option<Vec<String>>,
 ) -> Result<(), String> {
-    let run = |args: &[&str]| -> Result<(), String> {
+    let run = |args: &[&str]| -> Result<Output, String> {
         let output = Command::new("git")
             .args(args)
             .env("GIT_LITERAL_PATHSPECS", "1")
@@ -222,31 +220,84 @@ pub fn revert_worktree_changes(
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).to_string());
         }
-        Ok(())
+        Ok(output)
     };
 
     match paths.as_deref() {
-        Some(ps) if !ps.is_empty() => {
-            for p in ps {
-                // Tracked (incl. staged): restore index+worktree from HEAD.
-                if run(&["checkout", "HEAD", "--", p]).is_ok() {
-                    continue;
+        Some([]) => Ok(()),
+        Some(ps) => {
+            for path in ps {
+                if path.is_empty() {
+                    return Err("Cannot revert an empty path".to_string());
                 }
-                // Untracked: remove from disk. A staged-but-new file is left
-                // alone by clean (it's in the index) and reported honestly.
-                run(&["clean", "-fd", "--", p]).map_err(|e| {
-                    format!(
-                        "Could not revert '{}': not in HEAD and clean failed: {}",
-                        p.trim(),
-                        e
-                    )
+
+                // Non-overlay restore of the index and worktree for everything
+                // inside the selected path. Unlike `checkout -- <path>`, this
+                // also handles directories that mix committed and staged-new
+                // children: both become untracked or restored, never left
+                // staged. On an unborn HEAD, `reset` empties the index entry.
+                let reset = Command::new("git")
+                    .args(["reset", "--quiet", "--", path])
+                    .env("GIT_LITERAL_PATHSPECS", "1")
+                    .current_dir(&worktree_path)
+                    .output()
+                    .map_err(|e| format!("Failed to run git reset: {}", e))?;
+                if !reset.status.success() {
+                    return Err(format!(
+                        "Could not restore path '{}': {}",
+                        path,
+                        String::from_utf8_lossy(&reset.stderr).trim()
+                    ));
+                }
+
+                let indexed = run(&["ls-files", "-z", "--", path])?;
+                let in_head = Command::new("git")
+                    .args(["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", path])
+                    .env("GIT_LITERAL_PATHSPECS", "1")
+                    .current_dir(&worktree_path)
+                    .output()
+                    .map_err(|e| format!("Failed to run git ls-tree: {}", e))?;
+                // An unborn HEAD has no tree to compare against; treat it as
+                // empty rather than failing a purely untracked selection.
+                let head_missing = !in_head.status.success()
+                    && Command::new("git")
+                        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+                        .current_dir(&worktree_path)
+                        .output()
+                        .map(|probe| !probe.status.success())
+                        .unwrap_or(false);
+                if !in_head.status.success() && !head_missing {
+                    return Err(String::from_utf8_lossy(&in_head.stderr).to_string());
+                }
+
+                if !in_head.stdout.is_empty() || !indexed.stdout.is_empty() {
+                    // Re-materialize tracked content from the restored index.
+                    let checkout = Command::new("git")
+                        .args(["checkout", "--", path])
+                        .env("GIT_LITERAL_PATHSPECS", "1")
+                        .current_dir(&worktree_path)
+                        .output()
+                        .map_err(|e| format!("Failed to run git checkout: {}", e))?;
+                    if !checkout.status.success() {
+                        return Err(format!(
+                            "Could not restore tracked path '{}': {}",
+                            path,
+                            String::from_utf8_lossy(&checkout.stderr).trim()
+                        ));
+                    }
+                }
+
+                // This also removes untracked children of selected directories.
+                run(&["clean", "-fd", "--", path]).map_err(|error| {
+                    format!("Could not remove untracked path '{}': {}", path, error)
                 })?;
             }
             Ok(())
         }
-        _ => {
+        None => {
             run(&["reset", "--hard", "HEAD"])?;
-            run(&["clean", "-fd"])
+            run(&["clean", "-fd"])?;
+            Ok(())
         }
     }
 }
@@ -287,4 +338,184 @@ pub fn sync_worktree(worktree_path: String) -> Result<String, String> {
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_REPO_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestRepo(PathBuf);
+
+    impl TestRepo {
+        fn new() -> Self {
+            let id = NEXT_REPO_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("rednow-worktree-tests-{}-{id}", std::process::id()));
+            fs::create_dir_all(path.join("selected")).unwrap();
+            git(&path, &["init", "-q"]);
+            git(&path, &["config", "user.name", "Rednow Tests"]);
+            git(
+                &path,
+                &["config", "user.email", "rednow-tests@example.invalid"],
+            );
+            fs::write(path.join("tracked.txt"), "initial contents\n").unwrap();
+            fs::write(path.join("selected/tracked.txt"), "selected contents\n").unwrap();
+            git(&path, &["add", "--all"]);
+            git(&path, &["commit", "-qm", "initial"]);
+            Self(path)
+        }
+
+        fn path_string(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> Output {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    #[test]
+    fn empty_selected_paths_are_a_noop() {
+        let repo = TestRepo::new();
+        fs::write(repo.0.join("tracked.txt"), "modified\n").unwrap();
+        fs::write(repo.0.join("untracked.txt"), "keep me\n").unwrap();
+
+        revert_worktree_changes(repo.path_string(), Some(Vec::new())).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(repo.0.join("tracked.txt")).unwrap(),
+            "modified\n"
+        );
+        assert!(repo.0.join("untracked.txt").exists());
+    }
+
+    #[test]
+    fn staged_new_selection_removes_file_and_index_but_not_unrelated_files() {
+        let repo = TestRepo::new();
+        fs::write(repo.0.join("new-staged.txt"), "staged new\n").unwrap();
+        git(&repo.0, &["add", "--", "new-staged.txt"]);
+        fs::write(repo.0.join("unrelated.txt"), "leave alone\n").unwrap();
+
+        revert_worktree_changes(repo.path_string(), Some(vec!["new-staged.txt".to_string()]))
+            .unwrap();
+
+        assert!(!repo.0.join("new-staged.txt").exists());
+        assert!(repo.0.join("unrelated.txt").exists());
+        assert_eq!(
+            String::from_utf8_lossy(&git(&repo.0, &["status", "--porcelain"]).stdout).trim(),
+            "?? unrelated.txt"
+        );
+        assert!(
+            !Command::new("git")
+                .args(["ls-files", "--error-unmatch", "--", "new-staged.txt"])
+                .current_dir(&repo.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn selected_directory_removes_untracked_children_only_within_it() {
+        let repo = TestRepo::new();
+        fs::write(repo.0.join("selected/untracked-child.txt"), "remove\n").unwrap();
+        fs::write(repo.0.join("outside-untracked.txt"), "keep\n").unwrap();
+
+        revert_worktree_changes(repo.path_string(), Some(vec!["selected".to_string()])).unwrap();
+
+        assert!(!repo.0.join("selected/untracked-child.txt").exists());
+        assert!(repo.0.join("outside-untracked.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.0.join("selected/tracked.txt")).unwrap(),
+            "selected contents\n"
+        );
+    }
+
+    #[test]
+    fn selected_mixed_directory_leaves_nothing_staged() {
+        let repo = TestRepo::new();
+        fs::write(repo.0.join("selected/staged-new.txt"), "new\n").unwrap();
+        git(&repo.0, &["add", "--", "selected/staged-new.txt"]);
+        fs::write(repo.0.join("selected/tracked.txt"), "modified\n").unwrap();
+
+        revert_worktree_changes(repo.path_string(), Some(vec!["selected".to_string()])).unwrap();
+
+        assert!(!repo.0.join("selected/staged-new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.0.join("selected/tracked.txt")).unwrap(),
+            "selected contents\n"
+        );
+        let status = git(&repo.0, &["status", "--porcelain"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "nothing may remain staged or modified: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+    }
+
+    #[test]
+    fn selected_untracked_revert_works_before_the_first_commit() {
+        let id = NEXT_REPO_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("rednow-wt-unborn-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "-q"]);
+        git(&path, &["config", "user.name", "Rednow Tests"]);
+        git(
+            &path,
+            &["config", "user.email", "rednow-tests@example.invalid"],
+        );
+        fs::write(path.join("draft.txt"), "unsaved work\n").unwrap();
+
+        revert_worktree_changes(
+            path.to_string_lossy().to_string(),
+            Some(vec!["draft.txt".to_string()]),
+        )
+        .unwrap();
+
+        assert!(!path.join("draft.txt").exists());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn literal_pathspec_does_not_match_neighboring_names() {
+        let repo = TestRepo::new();
+        fs::write(repo.0.join("file[1].txt"), "initial\n").unwrap();
+        fs::write(repo.0.join("file1.txt"), "initial\n").unwrap();
+        git(&repo.0, &["add", "--", "file[1].txt", "file1.txt"]);
+        git(&repo.0, &["commit", "-qm", "add bracket names"]);
+        fs::write(repo.0.join("file[1].txt"), "selected modification\n").unwrap();
+        fs::write(repo.0.join("file1.txt"), "unrelated modification\n").unwrap();
+
+        revert_worktree_changes(repo.path_string(), Some(vec!["file[1].txt".to_string()])).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(repo.0.join("file[1].txt")).unwrap(),
+            "initial\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.0.join("file1.txt")).unwrap(),
+            "unrelated modification\n"
+        );
+    }
 }

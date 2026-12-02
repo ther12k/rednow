@@ -68,7 +68,7 @@ export const api = {
   gitGetLog: (repoPath: string, limit?: number): Promise<GitCommit[]> =>
     invoke('git_get_log', { repoPath, limit }),
 
-  // GitHub (read-only, via gh)
+  // GitHub via gh
   ghStatus: (): Promise<GhInfo> => invoke('gh_status'),
 
   ghRepoView: (repoPath: string): Promise<GhRepo | null> =>
@@ -81,9 +81,18 @@ export const api = {
     repoPath: string,
     name: string,
     visibility: string,
-    description: string
+    description: string,
+    expectedBranch: string,
+    expectedOid: string
   ): Promise<GhPublishResult> =>
-    invoke('gh_publish_repo', { repoPath, name, visibility, description }),
+    invoke('gh_publish_repo', {
+      repoPath,
+      name,
+      visibility,
+      description,
+      expectedBranch,
+      expectedOid,
+    }),
 
   // System
   revealInFileManager: (path: string): Promise<void> =>
@@ -188,11 +197,9 @@ export const api = {
   respondApproval: (
     requestId: string,
     allowed: boolean,
-    remember: boolean,
-    workspace: string,
-    kind: string
+    remember: boolean
   ): Promise<void> =>
-    invoke('agent_respond_approval', { requestId, allowed, remember, workspace, kind }),
+    invoke('agent_respond_approval', { requestId, allowed, remember }),
 
   onAgentStream: (
     callback: (payload: { run_id: string; chunk: string; is_done: boolean }) => void
@@ -298,12 +305,13 @@ export const api = {
 
   updateMemoryNote: (
     id: string,
+    workspace: string,
     title: string,
     content: string,
     tags: string
   ): Promise<void> =>
-    invoke('memory_update_note', { id, title, content, tags }),
+    invoke('memory_update_note', { id, workspace, title, content, tags }),
 
-  deleteMemoryNote: (id: string): Promise<void> =>
-    invoke('memory_delete_note', { id }),
+  deleteMemoryNote: (id: string, workspace: string): Promise<void> =>
+    invoke('memory_delete_note', { id, workspace }),
 };

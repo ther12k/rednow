@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from './lib/api';
+  import { startCaptureTracking } from './lib/captureState.svelte';
   import type { FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
@@ -16,7 +17,9 @@
   import MemoryPanel from './components/MemoryPanel.svelte';
 
   // Workspace State
-  let workspacePath = $state('/home/rizky/Workspace/Learning/rednow');
+  // Must not default to a machine-specific path: the remembered workspace or
+  // the user's Open/Clone action supplies it. Empty skips the startup load.
+  let workspacePath = $state('');
   let fileTree = $state<FileEntry[]>([]);
   let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory'>('files');
   let agentPrompt = $state('');
@@ -59,6 +62,7 @@
   }
 
   async function loadWorkspace(path: string) {
+    if (!path.trim()) return;
     try {
       workspacePath = path;
       fileTree = await api.listFiles(path, 4);
@@ -71,6 +75,10 @@
   }
 
   onMount(async () => {
+    // Capture completion is app-scoped: closing the Preview pane mid-capture
+    // must not lose the result.
+    startCaptureTracking((handler) => api.onPreviewCapture(handler));
+
     // Check if there is a remembered workspace in db
     try {
       const recents = await api.getRecentWorkspaces();
@@ -166,11 +174,13 @@
   }
 
   async function runClone() {
-    if (!cloneUrl.trim() || cloneBusy) return;
+    const repositoryUrl = cloneUrl.trim();
+    const parentDirectory = cloneParent.trim();
+    if (!repositoryUrl || cloneBusy) return;
     cloneBusy = true;
     cloneError = null;
     try {
-      const target = await api.cloneRepository(cloneUrl.trim(), cloneParent);
+      const target = await api.cloneRepository(repositoryUrl, parentDirectory);
       showClone = false;
       cloneUrl = '';
       await loadWorkspace(target);
@@ -236,8 +246,13 @@
         onkeydown={(e) => e.key === 'Enter' && loadWorkspace(workspacePath)}
         placeholder="Workspace path..."
       />
-      <button class="btn-load" onclick={() => loadWorkspace(workspacePath)}>Open</button>
-      <button class="btn-load" onclick={openCloneCard} title="Clone a git repository">Clone</button>
+      <button class="btn-load" onclick={() => loadWorkspace(workspacePath)} disabled={cloneBusy}>Open</button>
+      <button
+        class="btn-load"
+        onclick={openCloneCard}
+        disabled={cloneBusy}
+        title={cloneBusy ? 'Clone in progress' : 'Clone a git repository'}
+      >Clone</button>
     </div>
 
     {#if showClone}
@@ -249,14 +264,15 @@
           bind:value={cloneUrl}
           placeholder="https://github.com/owner/repo.git"
           onkeydown={(e) => e.key === 'Enter' && runClone()}
+          disabled={cloneBusy}
         />
         <label class="clone-label" for="clone-parent">Clone into</label>
-        <input id="clone-parent" type="text" bind:value={cloneParent} />
+        <input id="clone-parent" type="text" bind:value={cloneParent} disabled={cloneBusy} />
         {#if cloneError}
-          <div class="clone-error">{cloneError}</div>
+          <div class="clone-error" role="alert">{cloneError}</div>
         {/if}
         <div class="clone-actions">
-          <button class="btn-load" onclick={() => (showClone = false)}>Cancel</button>
+          <button class="btn-load" onclick={() => (showClone = false)} disabled={cloneBusy}>Cancel</button>
           <button class="btn-load btn-clone-go" onclick={runClone} disabled={cloneBusy || !cloneUrl.trim()}>
             {cloneBusy ? 'Cloning…' : 'Clone & Open'}
           </button>
@@ -445,7 +461,9 @@
               }}
             />
           {:else if activeTab === 'memory'}
-            <MemoryPanel {workspacePath} />
+            {#key workspacePath}
+              <MemoryPanel {workspacePath} />
+            {/key}
           {/if}
         </div>
       </aside>
@@ -659,6 +677,20 @@
     border: 1px solid var(--border-strong);
     border-radius: 4px;
     font-size: 12px;
+  }
+
+  .btn-load:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  :global(button:focus-visible),
+  :global(a:focus-visible),
+  :global(input:focus-visible),
+  :global(textarea:focus-visible),
+  :global(select:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .header-tools {

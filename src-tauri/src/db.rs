@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -258,10 +258,7 @@ pub fn db_delete_conversation(
 }
 
 #[tauri::command]
-pub fn db_get_setting(
-    state: tauri::State<DbState>,
-    key: String,
-) -> Result<Option<String>, String> {
+pub fn db_get_setting(state: tauri::State<DbState>, key: String) -> Result<Option<String>, String> {
     let conn = state.conn.lock().unwrap();
     let mut stmt = conn
         .prepare("SELECT value FROM app_settings WHERE key = ?1")
@@ -333,7 +330,9 @@ pub fn db_get_agent_session(
 ) -> Result<Option<String>, String> {
     let conn = state.conn.lock().unwrap();
     let mut stmt = conn
-        .prepare("SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2")
+        .prepare(
+            "SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2",
+        )
         .map_err(|e| e.to_string())?;
     let mut rows = stmt
         .query(params![conversation_id, provider])
@@ -444,7 +443,7 @@ pub fn memory_list_notes(
     state: tauri::State<DbState>,
     workspace: String,
 ) -> Result<Vec<MemoryNote>, String> {
-    Ok(memory_list_notes_inner(state.inner(), workspace, 100))
+    memory_list_notes_inner(state.inner(), workspace, 100)
 }
 
 #[tauri::command]
@@ -480,25 +479,42 @@ pub fn memory_create_note(
 pub fn memory_update_note(
     state: tauri::State<DbState>,
     id: String,
+    workspace: String,
     title: String,
     content: String,
     tags: String,
 ) -> Result<(), String> {
     let conn = state.conn.lock().unwrap();
     let now = current_timestamp();
-    conn.execute(
-        "UPDATE memory_notes SET title = ?2, content = ?3, tags = ?4, updated_at = ?5 WHERE id = ?1",
-        params![id, title, content, tags, now],
-    )
-    .map_err(|e| e.to_string())?;
+    let updated = conn
+        .execute(
+            "UPDATE memory_notes SET title = ?3, content = ?4, tags = ?5, updated_at = ?6
+             WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace, title, content, tags, now],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated == 0 {
+        return Err("Memory note not found in workspace".to_string());
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub fn memory_delete_note(state: tauri::State<DbState>, id: String) -> Result<(), String> {
+pub fn memory_delete_note(
+    state: tauri::State<DbState>,
+    id: String,
+    workspace: String,
+) -> Result<(), String> {
     let conn = state.conn.lock().unwrap();
-    conn.execute("DELETE FROM memory_notes WHERE id = ?1", params![id])
+    let deleted = conn
+        .execute(
+            "DELETE FROM memory_notes WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+        )
         .map_err(|e| e.to_string())?;
+    if deleted == 0 {
+        return Err("Memory note not found in workspace".to_string());
+    }
     Ok(())
 }
 
@@ -508,35 +524,31 @@ pub fn memory_list_notes_inner(
     db: &DbState,
     workspace: String,
     limit: usize,
-) -> Vec<MemoryNote> {
-    let conn = match db.conn.lock() {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    let mut stmt = match conn.prepare(
-        "SELECT id, workspace, title, content, tags, created_at, updated_at
-         FROM memory_notes WHERE workspace = ?1 ORDER BY updated_at DESC LIMIT ?2",
-    ) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
+) -> Result<Vec<MemoryNote>, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, workspace, title, content, tags, created_at, updated_at
+             FROM memory_notes WHERE workspace = ?1 ORDER BY updated_at DESC LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
 
-    let rows = stmt.query_map(params![workspace, limit as i64], |row| {
-        Ok(MemoryNote {
-            id: row.get(0)?,
-            workspace: row.get(1)?,
-            title: row.get(2)?,
-            content: row.get(3)?,
-            tags: row.get(4)?,
-            created_at: row.get(5)?,
-            updated_at: row.get(6)?,
+    let rows = stmt
+        .query_map(params![workspace, limit as i64], |row| {
+            Ok(MemoryNote {
+                id: row.get(0)?,
+                workspace: row.get(1)?,
+                title: row.get(2)?,
+                content: row.get(3)?,
+                tags: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
         })
-    });
+        .map_err(|e| e.to_string())?;
 
-    match rows {
-        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-        Err(_) => Vec::new(),
-    }
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 pub fn db_get_agent_session_inner(
@@ -546,7 +558,9 @@ pub fn db_get_agent_session_inner(
 ) -> Result<Option<String>, String> {
     let conn = db.conn.lock().unwrap();
     let mut stmt = conn
-        .prepare("SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2")
+        .prepare(
+            "SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2",
+        )
         .map_err(|e| e.to_string())?;
     let mut rows = stmt
         .query(params![conversation_id, provider])
@@ -592,4 +606,65 @@ pub fn db_set_approval_policy_inner(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    fn memory_db() -> DbState {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory_notes (
+                id TEXT PRIMARY KEY,
+                workspace TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        DbState {
+            conn: Mutex::new(conn),
+        }
+    }
+
+    #[test]
+    fn memory_list_returns_empty_only_for_a_valid_empty_query() {
+        let db = memory_db();
+        assert!(
+            memory_list_notes_inner(&db, "/project".to_string(), 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn memory_list_surfaces_unavailable_table_errors() {
+        let db = DbState {
+            conn: Mutex::new(Connection::open_in_memory().unwrap()),
+        };
+        assert!(memory_list_notes_inner(&db, "/project".to_string(), 10).is_err());
+    }
+
+    #[test]
+    fn memory_list_is_scoped_to_the_requested_workspace() {
+        let db = memory_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO memory_notes (id, workspace, title, content, tags, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '', 1, 1), (?5, ?6, ?7, ?8, '', 2, 2)",
+                params!["a", "/project-a", "A", "note A", "b", "/project-b", "B", "note B"],
+            )
+            .unwrap();
+        }
+
+        let notes = memory_list_notes_inner(&db, "/project-a".to_string(), 10).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].workspace, "/project-a");
+        assert_eq!(notes[0].title, "A");
+    }
 }

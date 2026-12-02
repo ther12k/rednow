@@ -5,8 +5,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tauri::{AppHandle, Emitter};
 
@@ -20,43 +20,92 @@ pub fn craft_cli_path() -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Ensure the craft-anything project dir + manifest exists for this workspace
-/// (schema: name/request/target/created_ms/updated_ms). Shared by the Claude
-/// MCP attach and the preview capture driver.
-fn ensure_craft_project(workspace: &str) -> Option<PathBuf> {
-    let rednow_dir = PathBuf::from(workspace).join(".rednow");
-    let project_dir = rednow_dir.join("craft-project");
-    fs::create_dir_all(&project_dir).ok()?;
+/// Serializes first-use project creation: Claude attachment and Preview can
+/// ask for the same workspace at the same time, and Craft rejects a directory
+/// it did not finish writing.
+static PROJECT_INIT_LOCK: Mutex<()> = Mutex::new(());
 
-    let manifest = project_dir.join("craft.json");
-    if !manifest.exists() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let bootstrap = serde_json::json!({
-            "name": "rednow-agent-session",
-            "request": "Rednow agent session",
-            "target": { "kind": "workspace", "path": workspace },
-            "created_ms": now,
-            "updated_ms": now,
-            "status": "new",
-        });
-        fs::write(&manifest, bootstrap.to_string()).ok()?;
-    }
-
-    Some(project_dir)
+/// Resolve the workspace once for filesystem work. Craft absolutizes
+/// `--project` but not `output_directory`, so every path handed to it must be
+/// absolute even when the user typed a relative workspace.
+fn workspace_root(workspace: &str) -> std::io::Result<PathBuf> {
+    fs::canonicalize(workspace)
 }
 
-/// Write the MCP config exposing craft-anything's tools to Claude Code runs,
-/// verified against craft-anything v0.4.0 (see docs/re-wonder/FINDINGS.md):
-/// - the MCP server is project-scoped and needs a `craft.json` manifest
-/// - run-code tools (web_site_open...) need `--allow-run` consent headlessly
-/// - `--all-tools` lists every toolset, not just Essentials
+/// Reopen a valid legacy evidence store (`project.toml`) instead of orphaning
+/// its evidence IDs; otherwise use the CLI-owned `.cany` project.
+fn craft_project_candidate(root: &std::path::Path) -> PathBuf {
+    let legacy = root.join(".rednow").join("craft-project");
+    if legacy.join("project.toml").is_file() {
+        return legacy;
+    }
+    root.join(".rednow").join("craft-project.cany")
+}
+
+/// Ensure the project exists before either caller spawns Craft. The CLI creates
+/// `project.toml` and subdirectories; an interrupted creation leaves a
+/// nonempty directory without that manifest, which every retry would reject.
+fn prepare_craft_project(root: &std::path::Path) -> std::io::Result<PathBuf> {
+    let _guard = PROJECT_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let project = craft_project_candidate(root);
+    if project.join("project.toml").is_file() {
+        return Ok(project);
+    }
+    // A directory with content but no manifest is a half-written project from
+    // an interrupted run. It cannot be repaired by Craft and must not be
+    // deleted (it may hold user evidence); fail with a clear cause instead.
+    if project.is_dir()
+        && fs::read_dir(&project)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Craft project at {} is incomplete (no project.toml); remove it to reinitialize",
+                project.display()
+            ),
+        ));
+    }
+    fs::create_dir_all(root.join(".rednow"))?;
+    let cli = craft_cli_path().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "craft-anything-cli is not installed",
+        )
+    })?;
+    // `capabilities` opens (creating if missing) the project and exits; it
+    // does not touch the network or a target.
+    let output = Command::new(cli)
+        .args([
+            "capabilities",
+            "--project",
+            project.to_string_lossy().as_ref(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() || !project.join("project.toml").is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!(
+                "Craft could not initialize {}: {}",
+                project.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    Ok(project)
+}
+
+/// Write the MCP config exposing craft-anything's tools to Claude Code runs.
+/// `--all-tools` lists every toolset, and `--allow-run` provides headless consent.
 pub fn craft_mcp_config(workspace: &str) -> Option<String> {
     let cli = craft_cli_path()?;
-    let project_dir = ensure_craft_project(workspace)?;
-    let path = PathBuf::from(workspace).join(".rednow").join("mcp.json");
+    let root = workspace_root(workspace).ok()?;
+    let project_dir = prepare_craft_project(&root).ok()?;
+    let path = root.join(".rednow").join("mcp.json");
 
     let config = serde_json::json!({
         "mcpServers": {
@@ -199,7 +248,13 @@ pub fn craft_tool_run(
             for line in reader.lines() {
                 match line {
                     Ok(l) => {
-                        let _ = ah.emit("craft:log", CraftLogEvent { id: sid.clone(), line: l });
+                        let _ = ah.emit(
+                            "craft:log",
+                            CraftLogEvent {
+                                id: sid.clone(),
+                                line: l,
+                            },
+                        );
                     }
                     Err(_) => break,
                 }
@@ -278,8 +333,7 @@ pub fn craft_tool_stop(state: tauri::State<CraftState>, id: String) -> Result<()
 /// List every craft-anything tool (the CLI's own catalog).
 #[tauri::command]
 pub fn craft_list_commands() -> Result<Vec<String>, String> {
-    let cli = craft_cli_path()
-        .ok_or_else(|| "craft-anything-cli is not installed".to_string())?;
+    let cli = craft_cli_path().ok_or_else(|| "craft-anything-cli is not installed".to_string())?;
 
     let output = Command::new(&cli)
         .arg("commands")
@@ -299,9 +353,10 @@ pub fn craft_list_commands() -> Result<Vec<String>, String> {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PreviewCaptureEvent {
-    pub stage: String,   // "running" | "done" | "error"
+    pub stage: String, // "running" | "done" | "error"
     pub message: String,
     pub directory: Option<String>,
+    pub workspace: String,
 }
 
 /// Wonder parity: `wonderDesktop.previewCapturePage` — clean-room capture of
@@ -324,20 +379,30 @@ pub fn preview_capture(
         return Err("A capture is already running — wait for it to finish".to_string());
     }
 
-    let cli = craft_cli_path()
-        .ok_or_else(|| "craft-anything-cli is not installed".to_string())?;
-    let project_dir = ensure_craft_project(&workspace)
-        .ok_or_else(|| "failed to prepare craft project dir".to_string())?;
+    // Own the global busy flag before any fallible setup so every early return
+    // releases it. The child is attached after the worker successfully starts it.
+    let capture_guard = CaptureGuard {
+        child: None,
+        flag: state.inner().capturing.clone(),
+    };
+
+    let cli = craft_cli_path().ok_or_else(|| "craft-anything-cli is not installed".to_string())?;
+    let root = workspace_root(&workspace)
+        .map_err(|e| format!("Workspace path cannot be resolved: {e}"))?;
+    // File-system paths must be absolute; event correlation keeps the original
+    // workspace string.
+    let project_dir = prepare_craft_project(&root)
+        .map_err(|e| format!("Failed to prepare Craft project: {e}"))?;
 
     // web_site_capture requires a NONEXISTENT destination (artifact_tools.rs
     // rejects any existing dir), so create only the parent and pass a fresh leaf.
-    let captures_root = PathBuf::from(&workspace).join(".rednow").join("captures");
+    let captures_root = root.join(".rednow").join("captures");
     fs::create_dir_all(&captures_root).map_err(|e| e.to_string())?;
     let out_dir = captures_root.join(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs()
+            .as_nanos()
             .to_string(),
     );
     let out_dir_str = out_dir.to_string_lossy().to_string();
@@ -350,23 +415,41 @@ pub fn preview_capture(
                 stage: stage.to_string(),
                 message,
                 directory,
+                workspace: workspace.clone(),
             },
         );
     };
 
-    emit("running", format!("Opening {} in a capture session…", url), None);
+    emit(
+        "running",
+        format!("Opening {} in a capture session…", url),
+        None,
+    );
 
-    let capturing_flag = state.inner().capturing.clone();
-
-    thread::spawn(move || {
+    let capture = move || {
+        let mut guard = capture_guard;
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         let fail = |msg: String| {
-            emit("error", msg, None);
+            let tail = stderr_tail.lock().unwrap();
+            let diagnosis = String::from_utf8_lossy(&tail).trim().to_string();
+            let message = if diagnosis.is_empty() {
+                msg
+            } else {
+                format!("{} — Craft stderr: {}", msg, diagnosis)
+            };
+            drop(tail);
+            emit("error", message, None);
         };
 
+        // This user-requested capture needs web and capture permissions only
+        // for this MCP process, not a persisted builder approval.
         let mut child = match Command::new(&cli)
             .args([
                 "mcp",
                 "--all-tools",
+                "--restricted",
+                "--allow-web",
+                "--allow-capture",
                 "--project",
                 project_dir.to_string_lossy().as_ref(),
                 "--allow-run",
@@ -374,14 +457,37 @@ pub fn preview_capture(
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
         {
             Ok(c) => c,
             Err(e) => return fail(format!("Failed to start craft MCP: {}", e)),
         };
 
-        let stdout = child.stdout.take().unwrap();
+        // Craft can print a startup diagnosis before MCP exists. Keep a bounded
+        // tail so a closed session is reported with a cause instead of only
+        // "session closed".
+        if let Some(mut stderr) = child.stderr.take() {
+            let captured = stderr_tail.clone();
+            thread::spawn(move || {
+                use std::io::Read;
+                let mut chunk = [0u8; 1024];
+                while let Ok(read) = stderr.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    let mut tail = captured.lock().unwrap();
+                    tail.extend_from_slice(&chunk[..read]);
+                    if tail.len() > 4096 {
+                        let excess = tail.len() - 4096;
+                        tail.drain(..excess);
+                    }
+                }
+            });
+        }
+
+        guard.child = Some(child);
+        let stdout = guard.child.as_mut().unwrap().stdout.take().unwrap();
         let (tx, rx) = mpsc::channel::<String>();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -399,10 +505,6 @@ pub fn preview_capture(
 
         // Every early return below unwinds through the guard: flag cleared,
         // child killed and reaped.
-        let mut guard = CaptureGuard {
-            child: Some(child),
-            flag: capturing_flag,
-        };
         let mut stdin = guard.child.as_mut().unwrap().stdin.take().unwrap();
         let mut next_id = 0u64;
 
@@ -465,31 +567,39 @@ pub fn preview_capture(
             }};
         }
 
-        // Verified sequence (docs/re-wonder/FINDINGS.md + scripts/craft_capture_site.py)
-        call!("initialize",
+        // Keep initialization, page open and capture in the same MCP process.
+        call!(
+            "initialize",
             serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {},
               "clientInfo": { "name": "rednow-preview", "version": "0.1.0" } }),
-            30);
-        let _ = writeln!(stdin, "{}", serde_json::json!({
-            "jsonrpc": "2.0", "method": "notifications/initialized"
-        }));
+            30
+        );
+        let _ = writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0", "method": "notifications/initialized"
+            })
+        );
         let _ = stdin.flush();
 
-        call!("tools/call",
-            serde_json::json!({ "name": "project_approvals_set",
-              "arguments": { "project": project_dir.to_string_lossy(), "kind": "web", "mode": "allow" } }),
-            30);
-        emit("running", "Page session approved — opening…".to_string(), None);
-
-        call!("tools/call",
+        call!(
+            "tools/call",
             serde_json::json!({ "name": "web_site_open", "arguments": { "url": url } }),
-            120);
-        emit("running", "Capturing layout, tokens and screenshots…".to_string(), None);
+            120
+        );
+        emit(
+            "running",
+            "Capturing layout, tokens and screenshots…".to_string(),
+            None,
+        );
 
-        call!("tools/call",
+        call!(
+            "tools/call",
             serde_json::json!({ "name": "web_site_capture",
               "arguments": { "output_directory": out_dir_str } }),
-            180);
+            180
+        );
 
         // Graceful exit first: closing stdin lets the MCP server finish
         // in-flight work and shut the browser down cleanly; the guard's
@@ -512,7 +622,78 @@ pub fn preview_capture(
             format!("Captured to {}", out_dir_str),
             Some(out_dir_str),
         );
-    });
+    };
+    thread::Builder::new()
+        .name("rednow-preview-capture".to_string())
+        .spawn(capture)
+        .map_err(|e| format!("Failed to start capture worker: {}", e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn project_preparation_prefers_valid_legacy_store_and_rejects_incomplete_cany() {
+        struct TestWorkspace(PathBuf);
+        impl Drop for TestWorkspace {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "rednow-craft-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&path).unwrap();
+        let workspace = TestWorkspace(path);
+
+        // A legacy `craft.json`-only directory is not a valid evidence store
+        // and must not be reopened; the CLI-owned path is used instead.
+        let legacy = workspace.0.join(".rednow/craft-project");
+        fs::create_dir_all(&legacy).unwrap();
+        let bootstrap = legacy.join("craft.json");
+        fs::write(&bootstrap, "legacy bootstrap data").unwrap();
+        let project = craft_project_candidate(&workspace.0);
+        assert_eq!(project, workspace.0.join(".rednow/craft-project.cany"));
+
+        // A legacy store with `project.toml` is valid and must be preferred so
+        // existing evidence IDs stay reachable.
+        fs::write(legacy.join("project.toml"), "schema = 1\n").unwrap();
+        assert_eq!(craft_project_candidate(&workspace.0), legacy);
+
+        // The broken bootstrap is never modified.
+        assert_eq!(
+            fs::read_to_string(&bootstrap).unwrap(),
+            "legacy bootstrap data"
+        );
+
+        // An interrupted CLI initialization leaves a nonempty `.cany` without
+        // a manifest; treat that as a diagnosable failure, not a retry loop.
+        fs::remove_dir_all(&legacy).unwrap();
+        let cany = workspace.0.join(".rednow/craft-project.cany");
+        fs::create_dir_all(&cany).unwrap();
+        fs::write(cany.join("partial"), "partial").unwrap();
+        let error = prepare_craft_project(&workspace.0).unwrap_err();
+        assert!(error.to_string().contains("incomplete"));
+    }
+
+    #[test]
+    fn capture_guard_releases_busy_flag_without_a_child() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let guard = CaptureGuard {
+            child: None,
+            flag: flag.clone(),
+        };
+
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
+    }
 }
