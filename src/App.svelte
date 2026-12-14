@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from './lib/api';
+  import { closeEditorTab } from './lib/editorTabClose.js';
   import { startCaptureTracking } from './lib/captureState.svelte';
   import type { FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
@@ -114,13 +115,11 @@
 
   function closeTab(path: string, e?: MouseEvent) {
     if (e) e.stopPropagation();
-    const idx = openTabs.findIndex((t) => t.path === path);
-    if (idx === -1) return;
+    const next = closeEditorTab(openTabs, activeFilePath, path, message => window.confirm(message));
+    if (!next) return;
 
-    openTabs.splice(idx, 1);
-    if (activeFilePath === path) {
-      activeFilePath = openTabs.length > 0 ? openTabs[openTabs.length - 1].path : null;
-    }
+    openTabs = next.tabs;
+    activeFilePath = next.activePath;
   }
 
   async function saveActiveFile() {
