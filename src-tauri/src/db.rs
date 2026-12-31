@@ -32,6 +32,14 @@ pub struct DbMessage {
     pub run_provider: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct DbMessagePage {
+    pub(crate) messages: Vec<DbMessage>,
+    pub(crate) before: Option<i64>,
+}
+
+const MESSAGE_PAGE_SIZE: usize = 60;
+
 fn current_timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -95,6 +103,16 @@ fn initialize_schema(conn: &Connection) -> Result<(), String> {
 
         CREATE INDEX IF NOT EXISTS agent_runs_conversation_idx
             ON agent_runs(conversation_id);
+
+        CREATE INDEX IF NOT EXISTS messages_conversation_idx
+            ON messages(conversation_id);
+
+        CREATE TABLE IF NOT EXISTS agent_output_chunks (
+            message_id TEXT NOT NULL,
+            byte_offset INTEGER NOT NULL,
+            chunk TEXT NOT NULL,
+            PRIMARY KEY (message_id, byte_offset)
+        ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS recent_workspaces (
             path TEXT PRIMARY KEY,
@@ -271,14 +289,14 @@ pub(crate) fn start_agent_run(
     Ok(session)
 }
 
-/// Save the full accumulated output, allowing a subsequent write to recover
-/// from a transient failure without losing any earlier chunks.
+/// Persist only the unwritten suffix; run status and output commit together.
 pub(crate) fn update_agent_run(
     db: &DbState,
     run_id: &str,
     conversation_id: &str,
     message_id: &str,
-    content: &str,
+    byte_offset: usize,
+    suffix: &str,
     status: &str,
 ) -> Result<(), String> {
     let mut conn = db.conn.lock().map_err(|_| "Database lock unavailable")?;
@@ -287,21 +305,19 @@ pub(crate) fn update_agent_run(
     let updated = tx
         .execute(
             "UPDATE agent_runs SET status = ?1, updated_at = ?2
-             WHERE run_id = ?3 AND conversation_id = ?4 AND agent_message_id = ?5",
+             WHERE run_id = ?3 AND conversation_id = ?4 AND agent_message_id = ?5
+             AND EXISTS (SELECT 1 FROM messages WHERE id = ?5 AND conversation_id = ?4 AND sender = 'agent')",
             params![status, now, run_id, conversation_id, message_id],
         )
         .map_err(|e| e.to_string())?;
     if updated != 1 {
         return Err("Agent run is no longer available".to_string());
     }
-    let updated = tx
-        .execute(
-            "UPDATE messages SET content = ?1 WHERE id = ?2 AND conversation_id = ?3 AND sender = 'agent'",
-            params![content, message_id, conversation_id],
-        )
-        .map_err(|e| e.to_string())?;
-    if updated != 1 {
-        return Err("Agent run message is no longer available".to_string());
+    if !suffix.is_empty() {
+        tx.execute(
+            "INSERT INTO agent_output_chunks (message_id, byte_offset, chunk) VALUES (?1, ?2, ?3)",
+            params![message_id, byte_offset, suffix],
+        ).map_err(|e| e.to_string())?;
     }
     if status != "running" {
         tx.execute(
@@ -313,32 +329,44 @@ pub(crate) fn update_agent_run(
     tx.commit().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn db_get_messages(
     state: tauri::State<DbState>,
     conversation_id: String,
-) -> Result<Vec<DbMessage>, String> {
-    get_messages_inner(&state, &conversation_id)
+    before: Option<i64>,
+) -> Result<DbMessagePage, String> {
+    get_message_page(&state, &conversation_id, before)
 }
 
-fn get_messages_inner(state: &DbState, conversation_id: &str) -> Result<Vec<DbMessage>, String> {
+pub(crate) fn get_message_page(
+    state: &DbState,
+    conversation_id: &str,
+    before: Option<i64>,
+) -> Result<DbMessagePage, String> {
     let conn = state.conn.lock().map_err(|_| "Database lock unavailable")?;
     let mut stmt = conn
         .prepare(
-            "SELECT m.id, m.conversation_id, m.sender, m.content, m.created_at,
+            "WITH page AS (
+                SELECT rowid, id, conversation_id, sender, content, created_at FROM messages
+                WHERE conversation_id = ?1 AND rowid < COALESCE(?2, 9223372036854775807)
+                ORDER BY rowid DESC LIMIT ?3
+             )
+             SELECT m.id, m.conversation_id, m.sender, m.content || COALESCE((
+                    SELECT group_concat(chunk, '') FROM (
+                        SELECT chunk FROM agent_output_chunks WHERE message_id = m.id ORDER BY byte_offset
+                    )), ''), m.created_at,
                     COALESCE(u.run_id, a.run_id), COALESCE(u.status, a.status),
-                    COALESCE(u.provider, a.provider)
-             FROM messages m
+                    COALESCE(u.provider, a.provider), m.rowid
+             FROM page m
              LEFT JOIN agent_runs u ON u.user_message_id = m.id AND u.conversation_id = m.conversation_id
              LEFT JOIN agent_runs a ON a.agent_message_id = m.id AND a.conversation_id = m.conversation_id
-             WHERE m.conversation_id = ?1
-             ORDER BY m.created_at ASC, m.rowid ASC",
+             ORDER BY m.rowid DESC",
         )
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map(params![conversation_id], |row| {
-            Ok(DbMessage {
+        .query_map(params![conversation_id, before, MESSAGE_PAGE_SIZE + 1], |row| {
+            Ok((row.get::<_, i64>(8)?, DbMessage {
                 id: row.get(0)?,
                 conversation_id: row.get(1)?,
                 sender: row.get(2)?,
@@ -347,7 +375,7 @@ fn get_messages_inner(state: &DbState, conversation_id: &str) -> Result<Vec<DbMe
                 run_id: row.get(5)?,
                 run_status: row.get(6)?,
                 run_provider: row.get(7)?,
-            })
+            }))
         })
         .map_err(|e| e.to_string())?;
 
@@ -355,7 +383,18 @@ fn get_messages_inner(state: &DbState, conversation_id: &str) -> Result<Vec<DbMe
     for row in rows {
         list.push(row.map_err(|e| e.to_string())?);
     }
-    Ok(list)
+    let has_older = list.len() > MESSAGE_PAGE_SIZE;
+    list.truncate(MESSAGE_PAGE_SIZE);
+    let before = if has_older { list.last().map(|(id, _)| *id) } else { None };
+    Ok(DbMessagePage {
+        messages: list.into_iter().rev().map(|(_, message)| message).collect(),
+        before,
+    })
+}
+
+#[cfg(test)]
+fn get_messages_inner(state: &DbState, conversation_id: &str) -> Result<Vec<DbMessage>, String> {
+    get_message_page(state, conversation_id, None).map(|page| page.messages)
 }
 
 #[tauri::command]
@@ -394,6 +433,12 @@ pub fn db_delete_conversation(
     agent.with_deletable_conversation(&conversation_id, || {
         let mut conn = state.conn.lock().map_err(|_| "Database lock unavailable")?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM agent_output_chunks WHERE message_id IN
+             (SELECT id FROM messages WHERE conversation_id = ?1)",
+            params![conversation_id],
+        )
+        .map_err(|e| e.to_string())?;
         for table in ["messages", "agent_sessions", "agent_runs"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE conversation_id = ?1"),
@@ -957,7 +1002,7 @@ mod agent_run_tests {
             };
             add_conversation(&db, "a", "/a");
             start_agent_run(&db, "r", "a", "/a", "Rednow Assistant", "hi").unwrap();
-            update_agent_run(&db, "r", "a", "run-agent-r", "partial output", "running").unwrap();
+            update_agent_run(&db, "r", "a", "run-agent-r", 0, "partial output", "running").unwrap();
         }
         let conn = Connection::open(&path).unwrap();
         initialize_schema(&conn).unwrap();
@@ -1029,12 +1074,12 @@ mod agent_run_tests {
         add_conversation(&db, "a", "/a");
         add_conversation(&db, "b", "/b");
         start_agent_run(&db, "r", "a", "/a", "Rednow Assistant", "hi").unwrap();
-        assert!(update_agent_run(&db, "r", "b", "run-agent-r", "wrong", "completed").is_err());
-        update_agent_run(&db, "r", "a", "run-agent-r", "partial", "running").unwrap();
+        assert!(update_agent_run(&db, "r", "b", "run-agent-r", 0, "wrong", "completed").is_err());
+        update_agent_run(&db, "r", "a", "run-agent-r", 0, "partial", "running").unwrap();
         let before = get_messages_inner(&db, "a").unwrap();
         assert_eq!(before[1].content, "partial");
         assert_eq!(before[1].run_status.as_deref(), Some("running"));
-        update_agent_run(&db, "r", "a", "run-agent-r", "partial output", "cancelled").unwrap();
+        update_agent_run(&db, "r", "a", "run-agent-r", 7, " output", "cancelled").unwrap();
         let after = get_messages_inner(&db, "a").unwrap();
         assert_eq!(after[1].content, "partial output");
         assert_eq!(after[1].run_status.as_deref(), Some("cancelled"));
@@ -1051,7 +1096,7 @@ mod agent_run_tests {
             .unwrap()
             .execute("DELETE FROM messages WHERE id = 'run-agent-r'", [])
             .unwrap();
-        assert!(update_agent_run(&db, "r", "a", "run-agent-r", "lost", "failed").is_err());
+        assert!(update_agent_run(&db, "r", "a", "run-agent-r", 0, "lost", "failed").is_err());
         let conn = db.conn.lock().unwrap();
         let status: String = conn
             .query_row(
@@ -1061,6 +1106,54 @@ mod agent_run_tests {
             )
             .unwrap();
         assert_eq!(status, "running");
+    }
+
+    #[test]
+    fn output_storage_only_writes_each_new_suffix() {
+        let db = test_database();
+        add_conversation(&db, "a", "/a");
+        start_agent_run(&db, "r", "a", "/a", "Rednow Assistant", "hello").unwrap();
+        for i in 0..256 {
+            update_agent_run(&db, "r", "a", "run-agent-r", i * 3, "abc", "running").unwrap();
+        }
+        update_agent_run(&db, "r", "a", "run-agent-r", 768, "", "completed").unwrap();
+        assert_eq!(get_messages_inner(&db, "a").unwrap()[1].content, "abc".repeat(256));
+        let conn = db.conn.lock().unwrap();
+        let stored: (i64, i64, i64) = conn.query_row(
+            "SELECT count(*), sum(length(chunk)),
+                    (SELECT length(content) FROM messages WHERE id = 'run-agent-r')
+             FROM agent_output_chunks WHERE message_id = 'run-agent-r'", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(stored, (256, 768, 0));
+    }
+
+    #[test]
+    fn message_pages_are_bounded_stable_and_conversation_scoped() {
+        let db = test_database();
+        add_conversation(&db, "a", "/a");
+        add_conversation(&db, "b", "/b");
+        for i in 0..75 {
+            start_agent_run(&db, &format!("r{i}"), "a", "/a", "Rednow Assistant", "hello").unwrap();
+        }
+        start_agent_run(&db, "other", "b", "/b", "Rednow Assistant", "other").unwrap();
+
+        let latest = get_message_page(&db, "a", None).unwrap();
+        assert_eq!(latest.messages.len(), MESSAGE_PAGE_SIZE);
+        assert_eq!(latest.messages.last().unwrap().id, "run-agent-r74");
+        start_agent_run(&db, "new", "a", "/a", "Rednow Assistant", "new").unwrap();
+        let older = get_message_page(&db, "a", latest.before).unwrap();
+        let oldest = get_message_page(&db, "a", older.before).unwrap();
+        assert_eq!(older.messages.len(), MESSAGE_PAGE_SIZE);
+        assert_eq!(oldest.messages.len(), 30);
+        assert!(oldest.before.is_none());
+        let all: Vec<_> = [oldest, older, latest].into_iter().flat_map(|page| {
+            page.messages.into_iter().map(|message| message.id)
+        }).collect();
+        let expected: Vec<_> = (0..75)
+            .flat_map(|i| [format!("run-user-r{i}"), format!("run-agent-r{i}")])
+            .collect();
+        assert_eq!(all, expected);
     }
 
     #[test]

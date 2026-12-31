@@ -25,9 +25,9 @@
 </script>
 
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { AgentMessage, AgentProviderInfo, AgentModelInfo, AgentRunSnapshot, AgentRuntimeSnapshot, DbConversation, DbMessage } from '../lib/types';
+  import type { AgentMessage, AgentProviderInfo, AgentModelInfo, AgentRunSnapshot, AgentRuntimeSnapshot, DbConversation, DbMessage, DbMessagePage } from '../lib/types';
 
   let { workspacePath = '' }: { workspacePath: string } = $props();
 
@@ -45,6 +45,11 @@
   let activeConversationId = $state<string | null>(null);
   let conversationWorkspace = $state('');
   let messages = $state<StudioMessage[]>([]);
+  let latestBefore = $state<number | null>(null);
+  let olderPage = $state<DbMessagePage | null>(null);
+  let loadingOlder = $state(false);
+  let historyError = $state('');
+  const shownMessages = $derived(olderPage ? olderPage.messages.map(toStudioMessage) : messages);
   let inputPrompt = $state('');
   let activeRun = $state<AgentRunSnapshot | null>(null);
   let unsavedRuns = $state<AgentRunSnapshot[]>([]);
@@ -87,6 +92,10 @@
   let viewEpoch = 0;
   let creationEpoch = 0;
   let chatScrollElement: HTMLDivElement;
+  let latestMessages: DbMessage[] = [];
+  let needsLatest = true;
+  let lastRunStamp = '';
+  let liveOutput: { runId: string; offset: number; text: string } | null = null;
 
   function uniqueId(prefix: string) {
     const suffix = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -115,8 +124,8 @@
     }, 20);
   }
 
-  // Stream events are notifications, not transcript storage. Serialize and
-  // coalesce reads; an event arriving during a read forces another read.
+  // Stream events notify the panel to fetch a byte delta. History is fetched
+  // only when the view changes or a run starts/settles.
   function requestRefresh(immediate = false) {
     if (disposed || !initialized) return;
     refreshRequested = true;
@@ -128,17 +137,25 @@
     refreshTimer = setTimeout(() => void refreshView(), immediate ? 0 : 60);
   }
 
-  function mergeMessages(dbMessages: DbMessage[], runtime: AgentRuntimeSnapshot, conversationId: string): StudioMessage[] {
-    const merged: StudioMessage[] = dbMessages.map((m) => ({
+  function toStudioMessage(m: DbMessage): StudioMessage {
+    return {
       id: m.id,
       sender: m.sender as 'user' | 'agent' | 'system',
       content: m.content,
       timestamp: new Date(m.created_at),
       runStatus: m.run_status,
       runProvider: m.run_provider,
-    }));
+    };
+  }
+
+  function visibleRuns(runtime: AgentRuntimeSnapshot, conversationId: string) {
     const snapshots = [...runtime.unsaved, ...(runtime.active ? [runtime.active] : [])];
-    for (const run of snapshots.filter((item) => item.conversation_id === conversationId && item.workspace === workspacePath)) {
+    return snapshots.filter((item) => item.conversation_id === conversationId && item.workspace === workspacePath);
+  }
+
+  function mergeMessages(dbMessages: DbMessage[], runs: AgentRunSnapshot[], activeId?: string): StudioMessage[] {
+    const merged = dbMessages.map(toStudioMessage);
+    for (const run of runs) {
       let message = merged.find((item) => item.id === run.agent_message_id);
       if (!message) {
         message = { id: run.agent_message_id, sender: 'agent', content: '', timestamp: new Date() };
@@ -146,10 +163,11 @@
       }
       // DB and runtime reads can straddle a chunk. Output is append-only, so
       // never replace a newer persisted transcript with an older snapshot.
-      if (run.content.length >= message.content.length) message.content = run.content;
+      const output = liveOutput?.runId === run.run_id ? liveOutput.text : run.content;
+      if (output.length >= message.content.length) message.content = output;
       message.runStatus = run.status;
       message.runProvider = run.provider;
-      message.isStreaming = runtime.active?.run_id === run.run_id && run.status === 'running';
+      message.isStreaming = activeId === run.run_id && run.status === 'running';
     }
     return merged.length ? merged : [welcomeMessage()];
   }
@@ -164,42 +182,98 @@
       const conversationId = activeConversationId;
       const workspaceVersion = workspaceEpoch;
       const viewVersion = viewEpoch;
-      const [runtimeResult, messagesResult] = await Promise.allSettled([
-        api.getAgentRuntimeState(),
-        conversationId ? api.getMessages(conversationId) : Promise.resolve([] as DbMessage[]),
-      ]);
-      if (disposed) break;
-
-      const runtime = runtimeResult.status === 'fulfilled' ? runtimeResult.value : null;
-      if (runtime) {
+      const current = () => !disposed && workspaceVersion === workspaceEpoch && viewVersion === viewEpoch &&
+        workspace === workspacePath && conversationId === activeConversationId;
+      try {
+        const runtime = await api.getAgentRuntimeState(conversationId ? {
+          conversation_id: conversationId,
+          run_id: liveOutput?.runId ?? null,
+          byte_offset: liveOutput?.offset ?? 0,
+        } : undefined);
+        if (!current()) continue;
         activeRun = runtime.active;
         unsavedRuns = runtime.unsaved;
         runtimeKnown = true;
-      } else {
+        if (!conversationId) continue;
+        const runs = visibleRuns(runtime, conversationId);
+        const streamed = runs.find((run) => run.run_id === runtime.active?.run_id) ??
+          runs.find((run) => run.run_id === liveOutput?.runId);
+        if (streamed) {
+          const previous = liveOutput?.runId === streamed.run_id && liveOutput.offset === streamed.output_start
+            ? liveOutput.text : '';
+          liveOutput = { runId: streamed.run_id, offset: streamed.output_end, text: previous + streamed.content };
+        }
+        const runStamp = runs.map((run) => `${run.run_id}:${run.status}:${run.persistence_error}`).join(',');
+        if (runStamp !== lastRunStamp) {
+          lastRunStamp = runStamp;
+          needsLatest = true;
+        }
+        const stickToBottom = !chatScrollElement ||
+          chatScrollElement.scrollHeight - chatScrollElement.scrollTop - chatScrollElement.clientHeight < 80;
+        if (needsLatest) {
+          needsLatest = false;
+          try {
+            const page = await api.getMessages(conversationId);
+            if (!current()) continue;
+            latestMessages = page.messages;
+            latestBefore = page.before;
+          } catch {
+            if (!current()) continue;
+            needsLatest = true;
+            syncNotice = 'Unable to load saved messages. Retrying; keep Rednow open if output is unsaved.';
+            if (runs.length) messages = mergeMessages(latestMessages, runs, runtime.active?.run_id);
+            continue;
+          }
+        }
+        syncNotice = null;
+        messages = mergeMessages(latestMessages, runs, runtime.active?.run_id);
+        if (stickToBottom && !olderPage) scrollToBottom();
+      } catch {
+        if (!current()) continue;
         runtimeKnown = false;
-      }
-      syncNotice = runtimeResult.status === 'rejected' || messagesResult.status === 'rejected'
-        ? 'Unable to synchronize agent state or messages. Retrying; do not close the app if output is unsaved.'
-        : null;
-
-      if (workspaceVersion !== workspaceEpoch || viewVersion !== viewEpoch || workspace !== workspacePath || conversationId !== activeConversationId) {
-        refreshRequested = true;
-        continue;
-      }
-      if (conversationId && runtime && messagesResult.status === 'fulfilled') {
-        messages = mergeMessages(messagesResult.value, runtime, conversationId);
-        scrollToBottom();
-      } else if (conversationId && runtime && messagesResult.status === 'rejected') {
-        // Keep showing an in-memory run even if SQLite is temporarily unavailable.
-        const cached = messages.filter((message) => message.id !== 'welcome').map((message) => ({
-          id: message.id, conversation_id: conversationId, sender: message.sender,
-          content: message.content, created_at: message.timestamp.getTime(),
-          run_id: null, run_status: message.runStatus ?? null, run_provider: message.runProvider ?? null,
-        }));
-        messages = mergeMessages(cached, runtime, conversationId);
+        syncNotice = 'Unable to synchronize agent state. Retrying; keep Rednow open if output is unsaved.';
       }
     }
     refreshing = false;
+  }
+
+  function resetHistory() {
+    messages = [];
+    latestMessages = [];
+    latestBefore = null;
+    olderPage = null;
+    loadingOlder = false;
+    historyError = '';
+    needsLatest = true;
+    lastRunStamp = '';
+    liveOutput = null;
+  }
+
+  async function loadOlder() {
+    const conversationId = activeConversationId;
+    const version = viewEpoch;
+    const before = olderPage ? olderPage.before : latestBefore;
+    if (!conversationId || before === null || loadingOlder) return;
+    loadingOlder = true;
+    historyError = '';
+    try {
+      const page = await api.getMessages(conversationId, before);
+      if (!disposed && version === viewEpoch) {
+        olderPage = page;
+        await tick();
+        if (!disposed && version === viewEpoch && chatScrollElement) chatScrollElement.scrollTop = 0;
+      }
+    } catch {
+      if (!disposed && version === viewEpoch) historyError = 'Could not load older messages.';
+    } finally {
+      if (!disposed && version === viewEpoch) loadingOlder = false;
+    }
+  }
+
+  function showLatest() {
+    olderPage = null;
+    historyError = '';
+    scrollToBottom();
   }
 
   function selectConversation(convId: string) {
@@ -210,7 +284,7 @@
     inputPrompt = unboundDrafts.get(workspacePath) ?? promptDrafts.get(convId) ?? '';
     unboundDrafts.delete(workspacePath);
     promptDrafts.set(convId, inputPrompt);
-    messages = [];
+    resetHistory();
     approvalNotice = null;
     hiddenApprovalId = null;
     runNotice = startErrors.get(convId) ?? null;
@@ -248,7 +322,7 @@
     conversationWorkspace = '';
     inputPrompt = '';
     conversations = [];
-    messages = [];
+    resetHistory();
     approvalNotice = null;
     conversationNotice = null;
     runNotice = null;
@@ -279,6 +353,7 @@
         inputPrompt = promptDrafts.get(conversationId) ?? inputPrompt;
         runNotice = startErrors.get(conversationId) ?? null;
       }
+      if (conversationId === activeConversationId && !isSubmitting) needsLatest = true;
       requestRefresh(true);
     };
     window.addEventListener(submissionEvent, onSubmissionChange);
@@ -288,7 +363,10 @@
     });
     void Promise.allSettled([
       track(api.onAgentStream((payload) => {
-        if (payload.is_done) api.showSystemNotification('Rednow', 'Agent run finished').catch(() => {});
+        if (payload.is_done) {
+          if (payload.conversation_id === activeConversationId) needsLatest = true;
+          api.showSystemNotification('Rednow', 'Agent run finished').catch(() => {});
+        }
         requestRefresh();
       })),
       track(api.onApprovalRequest(() => requestRefresh())),
@@ -362,6 +440,7 @@
     const workspace = workspacePath;
     if (!text || inputDisabled || !conversationId) return;
     const runId = uniqueId('run');
+    showLatest();
     pendingSubmissions.add(runId);
     promptDrafts.set(conversationId, '');
     startErrors.delete(conversationId);
@@ -501,7 +580,18 @@
         {/if}
       </div>
     {/if}
-    {#each messages as msg (msg.id)}
+    {#if latestBefore !== null || olderPage}
+      <div class="run-elsewhere">
+        {#if (olderPage ? olderPage.before : latestBefore) !== null}
+          <button class="btn-reveal" disabled={loadingOlder} onclick={loadOlder}>Older messages</button>
+        {/if}
+        {#if olderPage}
+          <button class="btn-reveal" disabled={loadingOlder} onclick={showLatest}>Latest messages</button>
+        {/if}
+        {#if historyError}<span role="alert">{historyError}</span>{/if}
+      </div>
+    {/if}
+    {#each shownMessages as msg (msg.id)}
       <div class="message-row {msg.sender}">
         <div class="bubble">
           <div class="bubble-header">

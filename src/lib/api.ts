@@ -34,7 +34,7 @@ import type {
   CraftStatusEvent,
   PreviewCaptureEvent,
   DbConversation,
-  DbMessage,
+  DbMessagePage,
   MemoryNote,
 } from './types';
 
@@ -223,8 +223,12 @@ export const api = {
   ): Promise<void> =>
     invoke('agent_run_prompt', { runId, conversationId, workspace, prompt, provider, model }),
 
-  getAgentRuntimeState: (): Promise<AgentRuntimeSnapshot> =>
-    invoke('agent_get_runtime_state'),
+  getAgentRuntimeState: (cursor?: {
+    conversation_id: string;
+    run_id: string | null;
+    byte_offset: number;
+  }): Promise<AgentRuntimeSnapshot> =>
+    invoke('agent_get_runtime_state', { cursor }),
 
   cancelAgent: (runId?: string): Promise<void> =>
     invoke('agent_cancel', { runId }),
@@ -269,8 +273,8 @@ export const api = {
   ): Promise<DbConversation> =>
     invoke('db_create_conversation', { id, workspace, title, provider }),
 
-  getMessages: (conversationId: string): Promise<DbMessage[]> =>
-    invoke('db_get_messages', { conversationId }),
+  getMessages: (conversationId: string, before?: number): Promise<DbMessagePage> =>
+    invoke('db_get_messages', { conversationId, before }),
 
   saveMessage: (
     id: string,

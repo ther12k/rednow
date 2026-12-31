@@ -100,7 +100,10 @@ pub struct AgentRunSnapshot {
     workspace: String,
     provider: String,
     agent_message_id: String,
-    content: String,
+    #[serde(skip)]
+    content: Arc<String>,
+    #[serde(skip)]
+    persisted_bytes: usize,
     status: String,
     cancel_requested: bool,
     persistence_error: bool,
@@ -108,10 +111,47 @@ pub struct AgentRunSnapshot {
     pending_approval: Option<AgentApprovalRequest>,
 }
 
+#[derive(Default, Deserialize)]
+pub struct AgentOutputCursor {
+    conversation_id: Option<String>,
+    run_id: Option<String>,
+    byte_offset: usize,
+}
+
+#[derive(Serialize)]
+struct AgentRunView {
+    #[serde(flatten)]
+    snapshot: AgentRunSnapshot,
+    content: String,
+    output_start: usize,
+    output_end: usize,
+}
+
+impl AgentRunSnapshot {
+    fn view(&self, cursor: &AgentOutputCursor) -> AgentRunView {
+        let visible = cursor.conversation_id.as_deref() == Some(self.conversation_id.as_str());
+        let output_end = if visible { self.content.len() } else { 0 };
+        let output_start = if visible
+            && cursor.run_id.as_deref() == Some(self.run_id.as_str())
+            && self.content.is_char_boundary(cursor.byte_offset)
+        {
+            cursor.byte_offset
+        } else {
+            0
+        };
+        AgentRunView {
+            snapshot: AgentRunSnapshot { content: Arc::default(), ..self.clone() },
+            content: self.content[output_start..output_end].to_string(),
+            output_start,
+            output_end,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct AgentRuntimeSnapshot {
-    active: Option<AgentRunSnapshot>,
-    unsaved: Vec<AgentRunSnapshot>,
+    active: Option<AgentRunView>,
+    unsaved: Vec<AgentRunView>,
 }
 
 /// One live agent run. The snapshot and child share a lock so cancellation,
@@ -133,32 +173,34 @@ pub struct AgentState {
     unsaved_runs: Arc<Mutex<HashMap<String, AgentRunSnapshot>>>,
 }
 
-fn save_snapshot(db: &DbState, snapshot: &AgentRunSnapshot) -> Result<(), String> {
+fn save_snapshot(db: &DbState, snapshot: &mut AgentRunSnapshot) -> Result<(), String> {
     crate::db::update_agent_run(
         db,
         &snapshot.run_id,
         &snapshot.conversation_id,
         &snapshot.agent_message_id,
-        &snapshot.content,
+        snapshot.persisted_bytes,
+        &snapshot.content[snapshot.persisted_bytes..],
         &snapshot.status,
-    )
+    )?;
+    snapshot.persisted_bytes = snapshot.content.len();
+    Ok(())
 }
 
 impl AgentState {
-    pub(crate) fn runtime_snapshot(&self, db: &DbState) -> AgentRuntimeSnapshot {
+    fn runtime_snapshot(&self, db: &DbState, cursor: &AgentOutputCursor) -> AgentRuntimeSnapshot {
         // Lock order everywhere is active run -> unsaved runs -> database.
         let active = self.active_run.lock().unwrap();
         let mut unsaved = self.unsaved_runs.lock().unwrap();
         let mut snapshots = Vec::with_capacity(unsaved.len());
         unsaved.retain(|_, snapshot| {
             let recovered = save_snapshot(db, snapshot).is_ok();
-            let mut visible = snapshot.clone();
-            visible.persistence_error = !recovered;
-            snapshots.push(visible);
+            snapshot.persistence_error = !recovered;
+            snapshots.push(snapshot.view(cursor));
             !recovered
         });
         AgentRuntimeSnapshot {
-            active: active.as_ref().map(|run| run.snapshot.clone()),
+            active: active.as_ref().map(|run| run.snapshot.view(cursor)),
             unsaved: snapshots,
         }
     }
@@ -183,12 +225,13 @@ impl AgentState {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn agent_get_runtime_state(
     state: tauri::State<AgentState>,
     db: tauri::State<DbState>,
+    cursor: Option<AgentOutputCursor>,
 ) -> AgentRuntimeSnapshot {
-    state.runtime_snapshot(&db)
+    state.runtime_snapshot(&db, &cursor.unwrap_or_default())
 }
 
 fn set_pending_approval(
@@ -426,8 +469,8 @@ impl RunOutcome {
 fn record_chunk(db: &DbState, slot: &Mutex<Option<ActiveRun>>, run_id: &str, text: &str) {
     let mut slot = slot.lock().unwrap();
     if let Some(run) = slot.as_mut().filter(|run| run.snapshot.run_id == run_id) {
-        run.snapshot.content.push_str(text);
-        run.snapshot.persistence_error = match save_snapshot(db, &run.snapshot) {
+        Arc::make_mut(&mut run.snapshot.content).push_str(text);
+        run.snapshot.persistence_error = match save_snapshot(db, &mut run.snapshot) {
             Ok(()) => false,
             Err(error) => {
                 log::error!("Unable to persist agent output: {error}");
@@ -453,10 +496,10 @@ fn finish_run(
         } else {
             ""
         };
-        run.snapshot.content.push_str(marker);
+        Arc::make_mut(&mut run.snapshot.content).push_str(marker);
         run.snapshot.status = outcome.status().to_string();
         run.snapshot.pending_approval = None;
-        run.snapshot.persistence_error = match save_snapshot(db, &run.snapshot) {
+        run.snapshot.persistence_error = match save_snapshot(db, &mut run.snapshot) {
             Ok(()) => false,
             Err(error) => {
                 log::error!("Unable to persist completed agent run: {error}");
@@ -517,7 +560,8 @@ pub fn agent_run_prompt(
                 workspace: workspace.clone(),
                 provider: provider.clone(),
                 agent_message_id: format!("run-agent-{run_id}"),
-                content: String::new(),
+                content: Arc::default(),
+                persisted_bytes: 0,
                 status: "running".into(),
                 cancel_requested: false,
                 persistence_error: false,
@@ -1585,13 +1629,11 @@ impl Drop for ActiveRunGuard {
             let mut run = slot.take().unwrap();
             let fallback = run.snapshot.status == "running";
             if fallback {
-                run.snapshot
-                    .content
-                    .push_str("\n[Agent run stopped unexpectedly]");
+                Arc::make_mut(&mut run.snapshot.content).push_str("\n[Agent run stopped unexpectedly]");
                 run.snapshot.status = "failed".to_string();
                 run.snapshot.pending_approval = None;
                 run.snapshot.persistence_error =
-                    save_snapshot(&self.app.state::<DbState>(), &run.snapshot).is_err();
+                    save_snapshot(&self.app.state::<DbState>(), &mut run.snapshot).is_err();
             }
             if run.snapshot.persistence_error {
                 self.unsaved
@@ -1700,7 +1742,8 @@ mod tests {
                 workspace: "/workspace-a".into(),
                 provider: "Rednow Assistant".into(),
                 agent_message_id: "run-agent-run-a".into(),
-                content: String::new(),
+                content: Arc::default(),
+                persisted_bytes: 0,
                 status: "running".into(),
                 cancel_requested: false,
                 persistence_error: false,
@@ -1712,6 +1755,40 @@ mod tests {
             child_reaped: false,
         });
         (db, state)
+    }
+
+    fn fixture_cursor() -> AgentOutputCursor {
+        AgentOutputCursor {
+            conversation_id: Some("conversation-a".into()),
+            ..AgentOutputCursor::default()
+        }
+    }
+
+    fn saved_output(db: &DbState) -> (String, String) {
+        let mut page = crate::db::get_message_page(db, "conversation-a", None).unwrap();
+        let message = page.messages.pop().unwrap();
+        (message.content, message.run_status.unwrap())
+    }
+
+    #[test]
+    fn runtime_returns_only_new_utf8_bytes_for_the_viewed_run() {
+        let (db, state) = run_fixture();
+        record_chunk(&db, &state.active_run, "run-a", "One \u{2713}");
+        let first = state.runtime_snapshot(&db, &fixture_cursor()).active.unwrap();
+        assert_eq!(first.output_end, 7);
+        let cursor = AgentOutputCursor {
+            run_id: Some("run-a".into()),
+            byte_offset: first.output_end,
+            ..fixture_cursor()
+        };
+        record_chunk(&db, &state.active_run, "run-a", " two");
+        let delta = state.runtime_snapshot(&db, &cursor).active.unwrap();
+        assert_eq!((delta.output_start, delta.output_end, delta.content.as_str()), (7, 11, " two"));
+        let partial_codepoint = AgentOutputCursor { byte_offset: 5, ..cursor };
+        let reset = state.runtime_snapshot(&db, &partial_codepoint).active.unwrap();
+        assert_eq!((reset.output_start, reset.content.as_str()), (0, "One \u{2713} two"));
+        let other = state.runtime_snapshot(&db, &AgentOutputCursor::default()).active.unwrap();
+        assert!(other.content.is_empty());
     }
 
     #[test]
@@ -1781,14 +1858,10 @@ mod tests {
         record_chunk(&db, &state.active_run, "unrelated-run", "wrong");
         record_chunk(&db, &state.active_run, "run-a", "failure");
         finish_run(&db, &state.active_run, "run-a", RunOutcome::Failed);
-        let snapshot = state.runtime_snapshot(&db).active.unwrap();
+        let snapshot = state.runtime_snapshot(&db, &fixture_cursor()).active.unwrap();
         assert_eq!(snapshot.content, "partial failure");
-        assert_eq!(snapshot.status, "failed");
-        let conn = db.conn.lock().unwrap();
-        let (content, status): (String, String) = conn.query_row(
-            "SELECT m.content, r.status FROM messages m JOIN agent_runs r ON r.agent_message_id = m.id WHERE r.run_id = 'run-a'",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+        assert_eq!(snapshot.snapshot.status, "failed");
+        let (content, status) = saved_output(&db);
         assert_eq!(
             (content.as_str(), status.as_str()),
             ("partial failure", "failed")
@@ -1799,31 +1872,22 @@ mod tests {
     fn transient_write_failure_keeps_output_and_next_chunk_repairs_it() {
         let (db, state) = run_fixture();
         db.conn.lock().unwrap().execute_batch(
-            "CREATE TRIGGER fail_output BEFORE UPDATE OF content ON messages BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+            "CREATE TRIGGER fail_output BEFORE INSERT ON agent_output_chunks BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
         ).unwrap();
         record_chunk(&db, &state.active_run, "run-a", "first");
-        let snapshot = state.runtime_snapshot(&db).active.unwrap();
+        let snapshot = state.runtime_snapshot(&db, &fixture_cursor()).active.unwrap();
         assert_eq!(snapshot.content, "first");
-        assert!(snapshot.persistence_error);
+        assert!(snapshot.snapshot.persistence_error);
         db.conn
             .lock()
             .unwrap()
             .execute_batch("DROP TRIGGER fail_output;")
             .unwrap();
         record_chunk(&db, &state.active_run, "run-a", " second");
-        let snapshot = state.runtime_snapshot(&db).active.unwrap();
+        let snapshot = state.runtime_snapshot(&db, &fixture_cursor()).active.unwrap();
         assert_eq!(snapshot.content, "first second");
-        assert!(!snapshot.persistence_error);
-        let stored: String = db
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT content FROM messages WHERE id = 'run-agent-run-a'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        assert!(!snapshot.snapshot.persistence_error);
+        let (stored, _) = saved_output(&db);
         assert_eq!(stored, "first second");
     }
 
@@ -1832,7 +1896,7 @@ mod tests {
         let (db, state) = run_fixture();
         record_chunk(&db, &state.active_run, "run-a", "preserved");
         db.conn.lock().unwrap().execute_batch(
-            "CREATE TRIGGER fail_output BEFORE UPDATE OF content ON messages BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+            "CREATE TRIGGER fail_output BEFORE UPDATE OF status ON agent_runs BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
         ).unwrap();
         finish_run(&db, &state.active_run, "run-a", RunOutcome::Cancelled);
         let run = state.active_run.lock().unwrap().take().unwrap();
@@ -1841,19 +1905,19 @@ mod tests {
             .lock()
             .unwrap()
             .insert(run.snapshot.run_id.clone(), run.snapshot);
-        let failed = state.runtime_snapshot(&db);
+        let failed = state.runtime_snapshot(&db, &fixture_cursor());
         assert!(failed.active.is_none());
         assert_eq!(failed.unsaved[0].content, "preserved");
-        assert!(failed.unsaved[0].persistence_error);
+        assert!(failed.unsaved[0].snapshot.persistence_error);
         db.conn
             .lock()
             .unwrap()
             .execute_batch("DROP TRIGGER fail_output;")
             .unwrap();
-        let recovered = state.runtime_snapshot(&db);
-        assert_eq!(recovered.unsaved[0].status, "cancelled");
-        assert!(!recovered.unsaved[0].persistence_error);
-        assert!(state.runtime_snapshot(&db).unsaved.is_empty());
+        let recovered = state.runtime_snapshot(&db, &fixture_cursor());
+        assert_eq!(recovered.unsaved[0].snapshot.status, "cancelled");
+        assert!(!recovered.unsaved[0].snapshot.persistence_error);
+        assert!(state.runtime_snapshot(&db, &fixture_cursor()).unsaved.is_empty());
         let stored: String = db
             .conn
             .lock()
@@ -1896,8 +1960,8 @@ mod tests {
             finish_run(&db, &state.active_run, "run-a", RunOutcome::Completed),
             "\n[Cancelled by user]"
         );
-        let snapshot = state.runtime_snapshot(&db).active.unwrap();
-        assert_eq!(snapshot.status, "cancelled");
+        let snapshot = state.runtime_snapshot(&db, &fixture_cursor()).active.unwrap();
+        assert_eq!(snapshot.snapshot.status, "cancelled");
         assert!(snapshot.content.ends_with("[Cancelled by user]"));
         assert!(request_cancellation(&state, Some("run-a")).is_err());
     }
@@ -1909,11 +1973,7 @@ mod tests {
         request_cancellation(&state, Some("run-a")).unwrap();
         record_chunk(&db, &state.active_run, "run-a", "\n[Cancelled by user]");
         finish_run(&db, &state.active_run, "run-a", RunOutcome::Cancelled);
-        let conn = db.conn.lock().unwrap();
-        let (content, status): (String, String) = conn.query_row(
-            "SELECT m.content, r.status FROM messages m JOIN agent_runs r ON r.agent_message_id = m.id WHERE r.run_id = 'run-a'",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+        let (content, status) = saved_output(&db);
         assert_eq!(content, "partial output\n[Cancelled by user]");
         assert_eq!(status, "cancelled");
     }
@@ -1955,11 +2015,7 @@ mod tests {
         state.shutdown();
         assert!(state.active_run.lock().unwrap().is_none());
         worker.join().unwrap();
-        let conn = db.conn.lock().unwrap();
-        let (content, status): (String, String) = conn.query_row(
-            "SELECT m.content, r.status FROM messages m JOIN agent_runs r ON r.agent_message_id = m.id WHERE r.run_id = 'run-a'",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+        let (content, status) = saved_output(&db);
         assert_eq!(
             (content.as_str(), status.as_str()),
             ("partial [Cancelled]", "cancelled")
@@ -2002,24 +2058,24 @@ mod tests {
             details: "Details".into(),
         };
         set_pending_approval(&state.active_run, "run-a", Some(request));
-        let snapshot = state.runtime_snapshot(&db).active.unwrap();
-        assert_eq!(snapshot.pending_approval.unwrap().request_id, "request-a");
+        let snapshot = state.runtime_snapshot(&db, &fixture_cursor()).active.unwrap();
+        assert_eq!(snapshot.snapshot.pending_approval.unwrap().request_id, "request-a");
         set_pending_approval(&state.active_run, "other-run", None);
         assert!(
             state
-                .runtime_snapshot(&db)
+                .runtime_snapshot(&db, &fixture_cursor())
                 .active
                 .unwrap()
-                .pending_approval
+                .snapshot.pending_approval
                 .is_some()
         );
         set_pending_approval(&state.active_run, "run-a", None);
         assert!(
             state
-                .runtime_snapshot(&db)
+                .runtime_snapshot(&db, &fixture_cursor())
                 .active
                 .unwrap()
-                .pending_approval
+                .snapshot.pending_approval
                 .is_none()
         );
     }

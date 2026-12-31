@@ -175,6 +175,8 @@ export interface AgentRunSnapshot {
   provider: string;
   agent_message_id: string;
   content: string;
+  output_start: number;
+  output_end: number;
   status: 'running' | 'completed' | 'failed' | 'cancelled';
   cancel_requested: boolean;
   persistence_error: boolean;
@@ -213,6 +215,11 @@ export interface DbMessage {
   run_id: string | null;
   run_status: string | null;
   run_provider: string | null;
+}
+
+export interface DbMessagePage {
+  messages: DbMessage[];
+  before: number | null;
 }
 
 // Workspace memory notes (injected into agent runs)
