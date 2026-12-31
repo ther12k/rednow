@@ -132,6 +132,8 @@ export interface PtySnapshot {
   sequence: number;
   // Chunk i has sequence first_sequence + i.
   output_chunks: string[];
+  // Non-null once the process is reaped and the retained output is final.
+  exit_code: number | null;
 }
 
 export interface PtyOutputEvent {

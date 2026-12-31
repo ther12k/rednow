@@ -20,13 +20,54 @@ struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
     input: PtyInput,
     child: Box<dyn PtyChild + Send + Sync>,
+    transcript: TerminalTranscript,
+    exited: Option<u32>,
+    reader_done: Arc<AtomicBool>,
+}
+
+struct TerminalTranscript {
     cwd: Option<String>,
     generation: u64,
     sequence: u64,
     output: VecDeque<String>,
     output_bytes: usize,
-    exited: Option<u32>,
-    reader_done: Arc<AtomicBool>,
+}
+
+impl TerminalTranscript {
+    fn snapshot(&self, id: &str, after_sequence: u64, exit_code: Option<u32>) -> TerminalSnapshot {
+        // The retained output is a contiguous suffix of the session stream.
+        let start = self.sequence + 1 - self.output.len() as u64;
+        let first_sequence = after_sequence
+            .min(self.sequence)
+            .saturating_add(1)
+            .max(start);
+        TerminalSnapshot {
+            id: id.to_string(),
+            cwd: self.cwd.clone(),
+            generation: self.generation,
+            first_sequence,
+            sequence: self.sequence,
+            output_chunks: self
+                .output
+                .iter()
+                .skip((first_sequence - start) as usize)
+                .cloned()
+                .collect(),
+            exit_code,
+        }
+    }
+
+    fn cursor(&self) -> TerminalOutputCursor {
+        TerminalOutputCursor {
+            generation: self.generation,
+            sequence: self.sequence,
+        }
+    }
+}
+
+struct CompletedTerminal {
+    transcript: TerminalTranscript,
+    exit_code: u32,
 }
 
 struct PtyInput {
@@ -108,8 +149,31 @@ impl Drop for PtyInput {
 #[derive(Default)]
 struct TerminalRegistry {
     sessions: HashMap<String, TerminalSession>,
+    completed: HashMap<String, CompletedTerminal>,
     next_generation: u64,
     shutting_down: bool,
+}
+
+impl TerminalRegistry {
+    fn complete(&mut self, id: &str, exit_code: u32, events: &TerminalEvents) {
+        let TerminalSession { transcript, .. } = self.sessions.remove(id).unwrap();
+        let event = TerminalExitEvent {
+            id: id.to_string(),
+            generation: transcript.generation,
+            sequence: transcript.sequence,
+            exit_code,
+        };
+        // Keep the bounded transcript, not the PTY handles. A view can recover
+        // the exit and its final sequence even if it missed both event streams.
+        self.completed.insert(
+            id.to_string(),
+            CompletedTerminal {
+                transcript,
+                exit_code,
+            },
+        );
+        (events.exit)(event);
+    }
 }
 
 #[derive(Default)]
@@ -154,6 +218,7 @@ pub struct TerminalSnapshot {
     pub first_sequence: u64,
     pub sequence: u64,
     pub output_chunks: Vec<String>,
+    pub exit_code: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -386,6 +451,7 @@ impl TerminalState {
         rows: u16,
         cmd: CommandBuilder,
         events: TerminalEvents,
+        replace_generation: Option<u64>,
     ) -> Result<u64, String> {
         if id.trim().is_empty() {
             return Err("PTY id cannot be empty".to_string());
@@ -405,6 +471,9 @@ impl TerminalState {
             }
             if registry.sessions.contains_key(&id) {
                 return Err(format!("PTY session already exists: {id}"));
+            }
+            if registry.completed.get(&id).map(|s| s.transcript.generation) != replace_generation {
+                return Err("PTY session changed; reconnect before starting a shell".to_string());
             }
 
             let size = PtySize {
@@ -444,17 +513,20 @@ impl TerminalState {
             drop(pair.slave);
             registry.next_generation = generation;
             let reader_done = Arc::new(AtomicBool::new(false));
+            registry.completed.remove(&id);
             registry.sessions.insert(
                 id.clone(),
                 TerminalSession {
                     master: pair.master,
                     input,
                     child,
-                    cwd,
-                    generation,
-                    sequence: 0,
-                    output: VecDeque::new(),
-                    output_bytes: 0,
+                    transcript: TerminalTranscript {
+                        cwd,
+                        generation,
+                        sequence: 0,
+                        output: VecDeque::new(),
+                        output_bytes: 0,
+                    },
                     exited: None,
                     reader_done: reader_done.clone(),
                 },
@@ -474,7 +546,7 @@ impl TerminalState {
                     let Some(session) = registry.sessions.get_mut(&monitor_id) else {
                         break;
                     };
-                    if session.generation != generation {
+                    if session.transcript.generation != generation {
                         break;
                     }
                     let status = match session.child.try_wait() {
@@ -504,15 +576,9 @@ impl TerminalState {
                     if registry
                         .sessions
                         .get(&monitor_id)
-                        .is_some_and(|s| s.generation == generation)
+                        .is_some_and(|s| s.transcript.generation == generation)
                     {
-                        let session = registry.sessions.remove(&monitor_id).unwrap();
-                        (monitor_events.exit)(TerminalExitEvent {
-                            id: monitor_id.clone(),
-                            generation,
-                            sequence: session.sequence,
-                            exit_code,
-                        });
+                        registry.complete(&monitor_id, exit_code, &monitor_events);
                     }
                     break;
                 }
@@ -538,22 +604,23 @@ impl TerminalState {
                             let Some(session) = registry.sessions.get_mut(&output_id) else {
                                 break;
                             };
-                            if session.generation != generation {
+                            let transcript = &mut session.transcript;
+                            if transcript.generation != generation {
                                 break;
                             }
-                            session.sequence += 1;
-                            session.output_bytes += data.len();
-                            session.output.push_back(data.clone());
-                            while session.output_bytes > OUTPUT_BUFFER_CAP {
-                                if let Some(chunk) = session.output.pop_front() {
-                                    session.output_bytes -= chunk.len();
+                            transcript.sequence += 1;
+                            transcript.output_bytes += data.len();
+                            transcript.output.push_back(data.clone());
+                            while transcript.output_bytes > OUTPUT_BUFFER_CAP {
+                                if let Some(chunk) = transcript.output.pop_front() {
+                                    transcript.output_bytes -= chunk.len();
                                 }
                             }
                             (output_events.output)(TerminalOutputEvent {
                                 id: output_id.clone(),
                                 data,
                                 generation,
-                                sequence: session.sequence,
+                                sequence: transcript.sequence,
                             });
                         }
                     }
@@ -574,7 +641,9 @@ impl TerminalState {
         let session = registry
             .sessions
             .get(id)
-            .filter(|session| session.exited.is_none() && session.generation == generation)
+            .filter(|session| {
+                session.exited.is_none() && session.transcript.generation == generation
+            })
             .ok_or_else(|| "PTY session not found or has been replaced".to_string())?;
         session.input.enqueue(data)
     }
@@ -584,17 +653,11 @@ impl TerminalState {
         let Some(session) = registry.sessions.get_mut(id) else {
             return Err(format!("PTY session not found: {id}"));
         };
-        if session.generation != generation {
+        if session.transcript.generation != generation {
             return Err("PTY session has been replaced; reconnect before stopping it".to_string());
         }
         let (exit_code, warning) = terminate_session(session)?;
-        let session = registry.sessions.remove(id).unwrap();
-        (events.exit)(TerminalExitEvent {
-            id: id.to_string(),
-            generation: session.generation,
-            sequence: session.sequence,
-            exit_code,
-        });
+        registry.complete(id, exit_code, events);
         match warning {
             Some(warning) => Err(warning),
             None => Ok(()),
@@ -608,10 +671,9 @@ impl TerminalState {
     fn output_cursor(&self, id: &str) -> TerminalOutputCursor {
         let registry = self.registry.lock().unwrap();
         if let Some(session) = registry.sessions.get(id) {
-            TerminalOutputCursor {
-                generation: session.generation,
-                sequence: session.sequence,
-            }
+            session.transcript.cursor()
+        } else if let Some(session) = registry.completed.get(id) {
+            session.transcript.cursor()
         } else {
             // No current session: only generations created after this lookup
             // are eligible, and all their output is live.
@@ -624,27 +686,15 @@ impl TerminalState {
 
     fn output_since(&self, id: &str, after_sequence: u64) -> Option<TerminalSnapshot> {
         let registry = self.registry.lock().unwrap();
-        registry.sessions.get(id).map(|session| {
-            // The retained output is a contiguous suffix of the session stream.
-            let start = session.sequence + 1 - session.output.len() as u64;
-            let first_sequence = after_sequence
-                .min(session.sequence)
-                .saturating_add(1)
-                .max(start);
-            TerminalSnapshot {
-                id: id.to_string(),
-                cwd: session.cwd.clone(),
-                generation: session.generation,
-                first_sequence,
-                sequence: session.sequence,
-                output_chunks: session
-                    .output
-                    .iter()
-                    .skip((first_sequence - start) as usize)
-                    .cloned()
-                    .collect(),
-            }
-        })
+        if let Some(session) = registry.sessions.get(id) {
+            Some(session.transcript.snapshot(id, after_sequence, None))
+        } else {
+            registry.completed.get(id).map(|session| {
+                session
+                    .transcript
+                    .snapshot(id, after_sequence, Some(session.exit_code))
+            })
+        }
     }
 
     /// Called during a graceful application exit, not when a panel is hidden.
@@ -658,6 +708,7 @@ impl TerminalState {
             }
         }
         registry.sessions.clear();
+        registry.completed.clear();
     }
 }
 
@@ -675,6 +726,7 @@ pub fn pty_spawn(
     cwd: Option<String>,
     cols: u16,
     rows: u16,
+    replace_generation: Option<u64>,
 ) -> Result<u64, String> {
     let shell = if cfg!(target_os = "windows") {
         "powershell.exe".to_string()
@@ -685,7 +737,15 @@ pub fn pty_spawn(
     if let Some(dir) = &cwd {
         cmd.cwd(dir);
     }
-    state.spawn(id, cwd, cols, rows, cmd, TerminalEvents::for_app(app))
+    state.spawn(
+        id,
+        cwd,
+        cols,
+        rows,
+        cmd,
+        TerminalEvents::for_app(app),
+        replace_generation,
+    )
 }
 
 #[tauri::command]
@@ -713,7 +773,7 @@ pub fn pty_resize(
     let session = registry
         .sessions
         .get(&id)
-        .filter(|session| session.exited.is_none() && session.generation == generation)
+        .filter(|session| session.exited.is_none() && session.transcript.generation == generation)
         .ok_or_else(|| "PTY session not found or has been replaced".to_string())?;
     session
         .master
@@ -921,8 +981,9 @@ mod tests {
                 None,
                 80,
                 24,
-                shell("printf 'hello-pty\\n'; read -r line; printf 'new-pty\\n'; read -r line; exit 7"),
+                shell("printf 'hello-pty\\n'; read -r line; printf 'new-pty\\n'; read -r line; printf 'final-pty\\n'; exit 7"),
                 events,
+                None,
             )
             .unwrap();
         wait_until(|| {
@@ -931,6 +992,7 @@ mod tests {
                 .is_some_and(|snapshot| snapshot.output_chunks.concat().contains("hello-pty"))
         });
         let snapshot = state.snapshot("test").unwrap();
+        assert_eq!(snapshot.exit_code, None);
         assert!(snapshot.sequence >= snapshot.first_sequence);
         assert!(snapshot.output_chunks.concat().contains("hello-pty"));
         let cursor = state.output_cursor("test");
@@ -960,14 +1022,23 @@ mod tests {
             .write("test", snapshot.generation, "\n".into())
             .unwrap();
         wait_until(|| !exits.lock().unwrap().is_empty());
-        assert!(state.snapshot("test").is_none());
-        let next_cursor = state.output_cursor("test");
-        assert!(next_cursor.generation > cursor.generation);
-        assert_eq!(next_cursor.sequence, 0);
+        assert!(state.registry.lock().unwrap().sessions.is_empty());
+        let completed = state.snapshot("test").unwrap();
+        assert_eq!(completed.generation, cursor.generation);
+        assert_eq!(completed.exit_code, Some(7));
+        assert!(completed.output_chunks.concat().contains("hello-pty"));
+        let final_suffix = state.output_since("test", suffix.sequence).unwrap();
+        assert_eq!(final_suffix.exit_code, Some(7));
+        assert_eq!(final_suffix.first_sequence, suffix.sequence + 1);
+        assert!(final_suffix.output_chunks.concat().contains("final-pty"));
+        assert!(!final_suffix.output_chunks.concat().contains("new-pty"));
+        let final_cursor = state.output_cursor("test");
+        assert_eq!(final_cursor.generation, cursor.generation);
+        assert_eq!(final_cursor.sequence, completed.sequence);
         let exit = exits.lock().unwrap()[0].clone();
         assert_eq!(exit.generation, snapshot.generation);
         assert_eq!(exit.exit_code, 7);
-        assert!(exit.sequence >= snapshot.sequence);
+        assert_eq!(exit.sequence, completed.sequence);
         assert!(
             output
                 .lock()
@@ -992,6 +1063,7 @@ mod tests {
                 24,
                 command,
                 events.clone(),
+                None,
             )
             .unwrap();
         let first = state.snapshot("test").unwrap();
@@ -1004,13 +1076,33 @@ mod tests {
                     80,
                     24,
                     shell("sleep 30"),
-                    events.clone()
+                    events.clone(),
+                    None,
                 )
                 .is_err()
         );
         assert!(state.kill("test", first.generation + 1, &events).is_err());
         assert_eq!(state.snapshot("test").unwrap().generation, first.generation);
         state.kill("test", first.generation, &events).unwrap();
+        let completed = state.snapshot("test").unwrap();
+        assert_eq!(completed.generation, first.generation);
+        assert!(completed.exit_code.is_some());
+        for replacement in [None, Some(first.generation + 1)] {
+            assert!(
+                state
+                    .spawn(
+                        "test".into(),
+                        None,
+                        80,
+                        24,
+                        shell("sleep 30"),
+                        events.clone(),
+                        replacement,
+                    )
+                    .is_err()
+            );
+            assert_eq!(state.output_cursor("test").generation, first.generation);
+        }
         state
             .spawn(
                 "test".into(),
@@ -1019,10 +1111,12 @@ mod tests {
                 24,
                 shell("sleep 30"),
                 events.clone(),
+                Some(first.generation),
             )
             .unwrap();
         let second = state.snapshot("test").unwrap();
         assert_ne!(first.generation, second.generation);
+        assert_eq!(second.exit_code, None);
         assert!(state.kill("test", first.generation, &events).is_err());
         assert!(
             state
@@ -1042,7 +1136,7 @@ mod tests {
         assert!(state.snapshot("test").is_none());
         assert!(
             state
-                .spawn("new".into(), None, 80, 24, shell("sleep 30"), events)
+                .spawn("new".into(), None, 80, 24, shell("sleep 30"), events, None)
                 .is_err()
         );
     }
@@ -1059,6 +1153,7 @@ mod tests {
                 24,
                 shell("stty raw -echo; printf ready; sleep 30"),
                 events.clone(),
+                None,
             )
             .unwrap();
         wait_until(|| {
@@ -1083,7 +1178,7 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "termination took {elapsed:?}"
         );
-        assert!(state.snapshot("test").is_none());
+        assert!(state.snapshot("test").unwrap().exit_code.is_some());
     }
 
     #[cfg(all(
@@ -1118,6 +1213,7 @@ mod tests {
                 24,
                 command,
                 events.clone(),
+                None,
             )
             .unwrap();
         let generation = state.snapshot("test").unwrap().generation;
@@ -1161,7 +1257,8 @@ mod tests {
                     80,
                     24,
                     command,
-                    events
+                    events,
+                    None,
                 )
                 .is_err()
         );

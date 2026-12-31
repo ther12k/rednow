@@ -54,7 +54,7 @@
     gapTimer = null;
     exitTimer = null;
     waitingExit = null;
-    term?.writeln(`\r\n[Shell exited${code === null ? '' : ` (code ${code})`}. Some jobs may still be running. Select Restart to open a new shell.]\r\n`);
+    term?.writeln(`\x18\r\n[Shell exited${code === null ? '' : ` (code ${code})`}. Some jobs may still be running. Select Restart to open a new shell.]\r\n`);
   }
 
   function drainOutput() {
@@ -69,16 +69,18 @@
       showExit(waitingExit.exit_code);
       return;
     }
-    if (!pendingOutput.size && gapTimer) {
-      clearTimeout(gapTimer);
-      gapTimer = null;
-    } else if (pendingOutput.size && !gapTimer) {
+    if (pendingOutput.size || waitingExit) {
       // If delivery was interrupted or reordered, restore the bounded backend
       // snapshot instead of displaying chunks in the wrong order.
-      gapTimer = setTimeout(() => {
-        gapTimer = null;
-        void resyncOutput();
-      }, 250);
+      if (!gapTimer && !resyncing) {
+        gapTimer = setTimeout(() => {
+          gapTimer = null;
+          void resyncOutput();
+        }, 250);
+      }
+    } else if (gapTimer) {
+      clearTimeout(gapTimer);
+      gapTimer = null;
     }
   }
 
@@ -114,8 +116,7 @@
     } else {
       lifecycle = 'stopping';
       waitingExit = event;
-      if (exitTimer) clearTimeout(exitTimer);
-      exitTimer = setTimeout(() => showExit(event.exit_code), 500);
+      if (!resyncing) drainOutput();
     }
   }
 
@@ -147,6 +148,7 @@
     for (const sequence of pendingOutput.keys()) {
       if (sequence <= lastSequence) pendingOutput.delete(sequence);
     }
+    if (snapshot.exit_code !== null) showExit(snapshot.exit_code);
   }
 
   async function resyncOutput() {
@@ -159,17 +161,24 @@
       const snapshot = await api.getPtySnapshot(mountedId, lastSequence);
       if (!isCurrent()) return;
       if (!snapshot) {
-        if (!waitingExit) showExit(null);
+        showExit(waitingExit?.exit_code ?? null);
         return;
       }
       if (snapshot.generation !== generation) {
-        lifecycle = 'error';
-        showError('This terminal session was replaced. Select Restart to reconnect.');
+        if (waitingExit) {
+          showExit(waitingExit.exit_code);
+        } else {
+          lifecycle = 'error';
+          showError('This terminal session was replaced. Select Restart to reconnect.');
+        }
         return;
       }
       applySnapshot(snapshot);
     } catch (e) {
-      if (!disposed && attempt === connectAttempt) showError(`Could not restore terminal output: ${e}`);
+      if (isCurrent()) {
+        showError(`Could not restore terminal output: ${e}`);
+        if (waitingExit) showExit(waitingExit.exit_code);
+      }
     } finally {
       if (attempt === connectAttempt) {
         resyncing = false;
@@ -178,8 +187,9 @@
     }
   }
 
-  async function connect() {
+  async function connect(restart = false) {
     if (disposed || !term) return;
+    const restartGeneration = restart && lifecycle === 'exited' ? activeGeneration : null;
     const attempt = ++connectAttempt;
     const isCurrent = () => !disposed && attempt === connectAttempt;
     lifecycle = 'connecting';
@@ -218,17 +228,22 @@
           (!latest || event.generation > latest.generation) ? event : latest, null
       );
       let spawnedGeneration: number | null = null;
+      let restartError: unknown;
       let snapshot = await api.getPtySnapshot(mountedId);
       if (!isCurrent()) return;
-      if (!snapshot && !latestExit(cursor.generation)) {
+      const replaceGeneration = snapshot && snapshot.generation === restartGeneration && snapshot.exit_code !== null
+        ? snapshot.generation : undefined;
+      if (replaceGeneration !== undefined || (!snapshot && !latestExit(cursor.generation))) {
         try {
-          spawnedGeneration = await api.ptySpawn(mountedId, mountedCwd || undefined, term.cols, term.rows);
+          spawnedGeneration = await api.ptySpawn(mountedId, mountedCwd || undefined, term.cols, term.rows, replaceGeneration);
+          snapshot = null;
         } catch (spawnError) {
-          // Another view may have created the same workspace session between
-          // our lookup and spawn. Attach only if it really exists now.
+          // Another view may have started a generation (which may already
+          // have exited). The backend never replaces it on a stale spawn.
           if (!isCurrent()) return;
           snapshot = await api.getPtySnapshot(mountedId);
           if (!snapshot) throw spawnError;
+          if (snapshot.generation === replaceGeneration) restartError = spawnError;
         }
         if (!isCurrent()) return;
         snapshot ??= await api.getPtySnapshot(mountedId);
@@ -267,6 +282,7 @@
       }
       queuedOutput.clear();
       applySnapshot(snapshot, historical);
+      if (restartError) showError(String(restartError));
       const exit = queuedExit.find((event) => event.generation === activeGeneration);
       queuedExit = [];
       if (exit) receiveExit(exit);
@@ -319,16 +335,18 @@
       if (!disposed && activeGeneration === generation && lifecycle === 'stopping' && !exitTimer) {
         // The exit event carries the final output sequence; this is only a
         // fallback if the event cannot be delivered.
-        exitTimer = setTimeout(() => showExit(null), 1000);
+        exitTimer = setTimeout(() => {
+          exitTimer = null;
+          void resyncOutput();
+        }, 1000);
       }
     } catch (e) {
       if (!disposed && activeGeneration === generation) {
         showError(String(e));
         if (lifecycle === 'stopping') {
-          const snapshot = await api.getPtySnapshot(mountedId).catch(() => null);
-          if (!disposed && activeGeneration === generation) {
-            if (snapshot?.generation === generation) lifecycle = 'running';
-            else showExit(null);
+          await resyncOutput();
+          if (!disposed && activeGeneration === generation && lifecycle === 'stopping' && !waitingExit) {
+            lifecycle = 'running';
           }
         }
       }
@@ -403,7 +421,7 @@
     {#if lifecycle === 'running'}
       <button onclick={endSession}>End Session</button>
     {:else if lifecycle === 'exited' || lifecycle === 'error'}
-      <button onclick={connect}>Restart</button>
+      <button onclick={() => void connect(true)}>Restart</button>
     {/if}
   </div>
   <div class="terminal-container" bind:this={termElement}></div>

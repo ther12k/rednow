@@ -100,7 +100,9 @@ const cwd = '/workspace';
 const id = `pty:${JSON.stringify([cwd, 'term-1'])}`;
 const generation = 42;
 const snapshot = (sequence, output_chunks, first_sequence = 1) =>
-  ({ id, cwd, generation, first_sequence, sequence, output_chunks });
+  ({ id, cwd, generation, first_sequence, sequence, output_chunks, exit_code: null });
+const completedSnapshot = (sequence, chunks, exit_code, first = 1) =>
+  ({ ...snapshot(sequence, chunks, first), exit_code });
 const emitOutput = (sequence, data, current = generation) =>
   emit('pty:output', { id, generation: current, sequence, data });
 const emitExit = (sequence, exit_code, current = generation) =>
@@ -368,27 +370,95 @@ test('Terminal puts a reordered exit after the last output, without duplicating 
   assert.equal(terminal.text().match(/\[Shell exited/g).length, 1);
 });
 
-test('Terminal retains exit and output during initial subscription without spawning a replacement', async (t) => {
-  const entered = deferred();
-  const resume = deferred();
-  const terminal = mountTerminal(t, () => null, {
-    history: 1,
-    spawn: () => assert.fail('the exited generation should be shown before restarting'),
-    gateListen: async (event, register) => {
-      if (event !== 'pty:write-error') return register();
-      entered.resolve();
-      await resume.promise;
-      return register();
-    },
-  });
-  await entered.promise;
-  await emitOutput(2, 'tail');
-  await emitExit(2, 7);
-  resume.resolve();
+test('Terminal exit matrix: final output survives each listener registration timing', async (t) => {
+  for (const listener of ['pty:output', 'pty:exit', 'pty:write-error']) {
+    for (const timing of ['before installation', 'before acknowledgement']) {
+      await t.test(`${listener} ${timing}`, async (t) => {
+        const entered = deferred();
+        const resume = deferred();
+        const chunks = ['history\x1b[5n', ' tail\x1b[6n'];
+        let completed = false;
+        let spawns = 0;
+        const terminal = mountTerminal(t, () => {
+          assert.ok(completed, 'snapshot fetched after exit');
+          return completedSnapshot(2, chunks, 7);
+        }, {
+          history: 1,
+          spawn: () => { spawns++; return generation + 1; },
+          gateListen: async (event, register) => {
+            if (event !== listener) return register();
+            const handler = timing === 'before acknowledgement' ? await register() : null;
+            entered.resolve();
+            await resume.promise;
+            return handler ?? register();
+          },
+        });
+        await entered.promise;
+        completed = true;
+        await emitOutput(2, chunks[1]);
+        await emitExit(2, 7);
+        resume.resolve();
+        await waitFor(() => terminal.status() === 'exited' || terminal.status() === 'running');
+        assert.equal(terminal.status(), 'exited');
+        await emitOutput(2, chunks[1]);
+        await emitExit(2, 7);
+        await terminal.flush();
+        assert.match(terminal.text(), /^history tail\n+\[Shell exited \(code 7\)/);
+        assert.equal(terminal.text().match(/\[Shell exited/g).length, 1);
+        assert.equal(spawns, 0);
+        assert.deepEqual(terminal.sent, []);
+      });
+    }
+  }
+});
+
+test('Terminal recovers a missing last chunk from the completed generation', async (t) => {
+  const terminal = mountTerminal(t, ({ afterSequence }) => {
+    if (afterSequence === undefined) return snapshot(1, ['history']);
+    assert.equal(afterSequence, 1);
+    return completedSnapshot(2, [' tail'], 0, 2);
+  }, { history: 1 });
+  await terminal.ready;
+  await emitExit(2, 0);
+  assert.equal(terminal.status(), 'stopping');
   await waitFor(() => terminal.status() === 'exited');
   await terminal.flush();
-  assert.match(terminal.text(), /^tail\n+\[Shell exited \(code 7\)/);
-  assert.deepEqual(terminal.sent, []);
+  assert.match(terminal.text(), /^history tail\n+\[Shell exited \(code 0\)/);
+});
+
+test('Terminal waits for in-flight gap recovery before showing the exit banner', async (t) => {
+  const requested = deferred();
+  const recovered = deferred();
+  const terminal = mountTerminal(t, ({ afterSequence }) => {
+    if (afterSequence === undefined) return snapshot(1, ['history']);
+    requested.resolve(afterSequence);
+    return recovered.promise;
+  }, { history: 1 });
+  await terminal.ready;
+  await emitOutput(3, 'tail');
+  assert.equal(await requested.promise, 1);
+  await emitExit(3, 7);
+  await delay(550);
+  assert.equal(terminal.status(), 'stopping');
+  recovered.resolve(completedSnapshot(3, [' ', 'tail'], 7, 2));
+  await waitFor(() => terminal.status() === 'exited');
+  await terminal.flush();
+  assert.match(terminal.text(), /^history tail\n+\[Shell exited \(code 7\)/);
+});
+
+test('Terminal attaches when a concurrent shell starts and exits before automatic spawn', async (t) => {
+  let attemptedSpawn = false;
+  const terminal = mountTerminal(t, () => attemptedSpawn ? completedSnapshot(1, ['short-lived'], 0) : null, {
+    spawn: ({ replaceGeneration }) => {
+      assert.equal(replaceGeneration, undefined);
+      assert.equal(attemptedSpawn, false);
+      attemptedSpawn = true;
+      throw new Error('PTY session changed');
+    },
+  });
+  await waitFor(() => terminal.status() === 'exited');
+  await terminal.flush();
+  assert.match(terminal.text(), /^short-lived\n+\[Shell exited \(code 0\)/);
 });
 
 test('Terminal does not mistake a stale exit for a newly starting session', async (t) => {
@@ -465,39 +535,48 @@ test('Terminal restart cannot send a reply from an old xterm write to the new sh
   assert.equal(terminal.line(), 'new');
 });
 
-test('Terminal restart clears an incomplete OSC before rendering the new shell', async (t) => {
-  const oldGeneration = generation - 1;
-  let current = oldGeneration;
-  const terminal = mountTerminal(t, () => {
-    if (current === null) return null;
-    if (current === oldGeneration) return { ...snapshot(1, ['old']), generation: oldGeneration };
-    return snapshot(1, ['new$ ']);
-  }, {
-    getCursor: () => ({ generation: current ?? generation, sequence: current === oldGeneration ? 1 : 0 }),
-    spawn: () => {
-      assert.equal(current, null);
-      current = generation;
-      return generation;
-    },
-  });
-  await terminal.ready;
-  await emitOutput(2, '\x1b]0;', oldGeneration);
-  await terminal.flush();
-  current = null;
-  await emitExit(2, 7, oldGeneration);
-  assert.equal(terminal.status(), 'exited');
+test('Terminal parser restart matrix: incomplete sequences do not affect a new shell', async (t) => {
+  for (const prefix of ['\x1b]0;', '\x1b]2;title', '\x1b]8;;link', '\x1b[31', '\x1bPqdata', '\x1b_']) {
+    for (const flush of [true, false]) {
+      await t.test(`${JSON.stringify(prefix)}, ${flush ? 'flushed' : 'queued'}`, async (t) => {
+        const oldGeneration = generation - 1;
+        let current = oldGeneration;
+        let completed = false;
+        const terminal = mountTerminal(t, () => {
+          if (current === generation) return snapshot(1, ['new$ ']);
+          return completed
+            ? { ...completedSnapshot(2, ['old', prefix], 7), generation: oldGeneration }
+            : { ...snapshot(1, ['old']), generation: oldGeneration };
+        }, {
+          getCursor: () => ({ generation: current, sequence: completed ? 2 : 1 }),
+          spawn: ({ replaceGeneration }) => {
+            assert.ok(completed);
+            assert.equal(replaceGeneration, oldGeneration);
+            current = generation;
+            return generation;
+          },
+        });
+        await terminal.ready;
+        await emitOutput(2, prefix, oldGeneration);
+        if (flush) await terminal.flush();
+        completed = true;
+        await emitExit(2, 7, oldGeneration);
+        assert.equal(terminal.status(), 'exited');
 
-  terminal.restart();
-  await waitFor(() => terminal.status() === 'running');
-  await terminal.flush();
-  const prompt = terminal.line();
-  await emitOutput(2, 'live\x1b[6n');
-  await terminal.flush();
-  assert.deepEqual({ prompt, line: terminal.line(), replies: terminal.sent }, {
-    prompt: 'new$ ',
-    line: 'new$ live',
-    replies: [[id, '\x1b[1;10R', generation]],
-  });
+        terminal.restart();
+        await waitFor(() => terminal.status() === 'running');
+        await terminal.flush();
+        const prompt = terminal.line();
+        await emitOutput(2, 'live\x1b[6n');
+        await terminal.flush();
+        assert.deepEqual({ prompt, line: terminal.line(), replies: terminal.sent }, {
+          prompt: 'new$ ',
+          line: 'new$ live',
+          replies: [[id, '\x1b[1;10R', generation]],
+        });
+      });
+    }
+  }
 });
 
 test('Preview withdraws a lost endpoint and follows only the verified replacement', async (t) => {

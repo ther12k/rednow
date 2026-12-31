@@ -180,8 +180,8 @@ export const api = {
     listen('devserver:status', (event) => callback(event.payload as DevServerStatusEvent)),
 
   // Terminal PTY
-  ptySpawn: (id: string, cwd?: string, cols?: number, rows?: number): Promise<number> =>
-    invoke('pty_spawn', { id, cwd, cols: cols || 80, rows: rows || 24 }),
+  ptySpawn: (id: string, cwd?: string, cols?: number, rows?: number, replaceGeneration?: number): Promise<number> =>
+    invoke('pty_spawn', { id, cwd, cols: cols || 80, rows: rows || 24, replaceGeneration }),
 
   ptyWrite: (id: string, data: string, generation: number): Promise<void> =>
     invoke('pty_write', { id, data, generation }),
