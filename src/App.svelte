@@ -5,7 +5,6 @@
   import type { FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
-  import Terminal from './components/Terminal.svelte';
   import AgentStudio from './components/AgentStudio.svelte';
   import GitStatusPanel from './components/GitStatusPanel.svelte';
   import WorktreePanel from './components/WorktreePanel.svelte';
@@ -40,6 +39,7 @@
   let activeFilePath = $state<string | null>(null);
   let EditorComponent = $state<typeof import('./components/Editor.svelte').default | null>(null);
   let editorImport: Promise<typeof import('./components/Editor.svelte')> | null = null;
+  let TerminalComponent = $state<typeof import('./components/Terminal.svelte').default | null>(null);
 
   function loadEditor() {
     if (!editorImport) {
@@ -53,7 +53,7 @@
 
   // Panel Visibility
   let showSidebar = $state(true);
-  let showTerminal = $state(true);
+  let showTerminal = $state(false);
   let showAgentStudio = $state(true);
   let showPreview = $state(false);
   let previewUrl = $state('');
@@ -79,6 +79,17 @@
       toastMessage = null;
     }, 4000);
   }
+
+  $effect(() => {
+    if (showTerminal && workspacePath && !TerminalComponent) {
+      void import('./components/Terminal.svelte').then((module) => {
+        TerminalComponent = module.default;
+      }).catch((error) => {
+        showTerminal = false;
+        showToast(`Cannot load terminal: ${error}`);
+      });
+    }
+  });
 
   async function loadWorkspace(path: string): Promise<boolean> {
     const requestedPath = path.trim();
@@ -624,7 +635,15 @@
             <button class="terminal-close" onclick={() => (showTerminal = false)}>✕</button>
           </div>
           <div class="terminal-body">
-            <Terminal cwd={workspacePath} />
+            {#if workspacePath && TerminalComponent}
+              {#key workspacePath}
+                <TerminalComponent cwd={workspacePath} />
+              {/key}
+            {:else if workspacePath}
+              <div class="terminal-placeholder">Loading terminal…</div>
+            {:else}
+              <div class="terminal-placeholder">Open a workspace to start a terminal.</div>
+            {/if}
           </div>
         </div>
       {/if}
@@ -1061,6 +1080,12 @@
   .terminal-body {
     flex: 1;
     overflow: hidden;
+  }
+
+  .terminal-placeholder {
+    padding: 12px;
+    color: var(--text-muted);
+    font-size: 12px;
   }
 
   .terminal-close {

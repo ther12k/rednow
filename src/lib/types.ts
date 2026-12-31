@@ -100,6 +100,28 @@ export interface DevServerStatusEvent {
   port: number;
 }
 
+export interface PtySnapshot {
+  id: string;
+  cwd: string | null;
+  generation: number;
+  sequence: number;
+  output: string;
+}
+
+export interface PtyOutputEvent {
+  id: string;
+  data: string;
+  generation: number;
+  sequence: number;
+}
+
+export interface PtyExitEvent {
+  id: string;
+  generation: number;
+  sequence: number;
+  exit_code: number;
+}
+
 export interface AgentProviderInfo {
   name: string;
   installed: boolean;

@@ -82,6 +82,7 @@ pub fn run() {
             terminal::pty_resize,
             terminal::pty_kill,
             terminal::list_pty_sessions,
+            terminal::get_pty_snapshot,
             // Agent commands
             agent::detect_agent_providers,
             agent::list_agent_models,

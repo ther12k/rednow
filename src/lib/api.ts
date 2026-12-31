@@ -17,6 +17,9 @@ import type {
   DevServerConfig,
   DevServerLogEvent,
   DevServerStatusEvent,
+  PtySnapshot,
+  PtyOutputEvent,
+  PtyExitEvent,
   AgentProviderInfo,
   AgentModelInfo,
   AgentApprovalRequest,
@@ -169,20 +172,26 @@ export const api = {
   ptySpawn: (id: string, cwd?: string, cols?: number, rows?: number): Promise<void> =>
     invoke('pty_spawn', { id, cwd, cols: cols || 80, rows: rows || 24 }),
 
-  ptyWrite: (id: string, data: string): Promise<void> =>
-    invoke('pty_write', { id, data }),
+  ptyWrite: (id: string, data: string, generation: number): Promise<void> =>
+    invoke('pty_write', { id, data, generation }),
 
-  ptyResize: (id: string, cols: number, rows: number): Promise<void> =>
-    invoke('pty_resize', { id, cols, rows }),
+  ptyResize: (id: string, cols: number, rows: number, generation: number): Promise<void> =>
+    invoke('pty_resize', { id, cols, rows, generation }),
 
-  ptyKill: (id: string): Promise<void> =>
-    invoke('pty_kill', { id }),
+  ptyKill: (id: string, generation: number): Promise<void> =>
+    invoke('pty_kill', { id, generation }),
 
   listPtySessions: (): Promise<string[]> =>
     invoke('list_pty_sessions'),
 
-  onPtyOutput: (callback: (payload: { id: string; data: string }) => void): Promise<UnlistenFn> =>
-    listen('pty:output', (event) => callback(event.payload as { id: string; data: string })),
+  getPtySnapshot: (id: string): Promise<PtySnapshot | null> =>
+    invoke('get_pty_snapshot', { id }),
+
+  onPtyOutput: (callback: (payload: PtyOutputEvent) => void): Promise<UnlistenFn> =>
+    listen('pty:output', (event) => callback(event.payload as PtyOutputEvent)),
+
+  onPtyExit: (callback: (payload: PtyExitEvent) => void): Promise<UnlistenFn> =>
+    listen('pty:exit', (event) => callback(event.payload as PtyExitEvent)),
 
   // Agent Studio
   detectProviders: (): Promise<AgentProviderInfo[]> =>
