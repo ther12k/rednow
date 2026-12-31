@@ -9,17 +9,11 @@
   } = $props();
 
   let figmaUrl = $state('');
-  let figmaToken = $state('');
-  let isSaved = $state(false);
   let embedUrl = $state<string | null>(null);
+  const inlineEmbedAllowed = !navigator.userAgent.toLowerCase().includes('linux');
 
   onMount(async () => {
     try {
-      const savedToken = await api.getSetting('figma_access_token');
-      if (savedToken) {
-        figmaToken = savedToken;
-        isSaved = true;
-      }
       const savedUrl = await api.getSetting('figma_recent_url');
       if (savedUrl) {
         figmaUrl = savedUrl;
@@ -29,16 +23,6 @@
       console.error('Failed to load figma settings:', e);
     }
   });
-
-  async function saveToken() {
-    if (!figmaToken.trim()) return;
-    try {
-      await api.setSetting('figma_access_token', figmaToken.trim());
-      isSaved = true;
-    } catch (e) {
-      console.error('Failed to save token:', e);
-    }
-  }
 
   function updateEmbed(url: string) {
     if (!url.trim()) {
@@ -81,22 +65,7 @@
   </div>
 
   <div class="figma-inputs">
-    <!-- Token Setup -->
-    <div class="form-row">
-      <label for="figma-token">Figma Access Token (PAT):</label>
-      <div class="input-with-btn">
-        <input
-          id="figma-token"
-          type="password"
-          bind:value={figmaToken}
-          placeholder="figd_..."
-        />
-        <button class="btn-save" onclick={saveToken}>
-          {isSaved ? '✓ Saved' : 'Save'}
-        </button>
-      </div>
-      <span class="hint">Required for Figma MCP tool to read components and tokens.</span>
-    </div>
+    <p class="hint">Configure Figma access in your agent or MCP provider. Rednow does not pass stored tokens to it.</p>
 
     <!-- Figma File URL -->
     <div class="form-row">
@@ -125,20 +94,27 @@
 
   <!-- Live Figma Embed Viewer -->
   <div class="embed-viewport">
-    {#if embedUrl}
+    {#if embedUrl && inlineEmbedAllowed}
       <iframe
         src={embedUrl}
         title="Figma Live Preview"
         allowfullscreen
       ></iframe>
+    {:else if embedUrl}
+      <div class="embed-placeholder">
+        <div class="placeholder-icon">↗</div>
+        <h3>Open Figma in your browser</h3>
+        <p>Embedded pages are disabled on Linux to keep them isolated from Rednow's native commands.</p>
+        <button class="btn-action" onclick={() => embedUrl && api.openExternalUrl(embedUrl).catch(console.error)}>
+          Open Figma ↗
+        </button>
+      </div>
     {:else}
       <div class="embed-placeholder">
         <div class="placeholder-icon">🎨</div>
         <h3>Figma Design Canvas</h3>
         <p>Paste a Figma design URL above to preview the frames or ask the agent to turn designs into code.</p>
-        <div class="mcp-hint">
-          <span>Powered by <code>figma-developer-mcp</code> & <code>figwright</code></span>
-        </div>
+        <div class="mcp-hint">Agent actions require a configured Figma integration.</div>
       </div>
     {/if}
   </div>
@@ -188,24 +164,10 @@
     color: var(--text-muted);
   }
 
-  .input-with-btn {
-    display: flex;
-    gap: 6px;
-  }
-
-  .input-with-btn input, .form-row input {
+  .form-row input {
     flex: 1;
     padding: 4px 8px;
     font-size: 12px;
-  }
-
-  .btn-save {
-    padding: 4px 10px;
-    background: var(--bg-hover);
-    border: 1px solid var(--border-strong);
-    border-radius: 4px;
-    font-size: 11px;
-    color: var(--text-main);
   }
 
   .hint {
@@ -282,12 +244,5 @@
   .mcp-hint {
     font-size: 10.5px;
     color: var(--text-faint);
-  }
-
-  .mcp-hint code {
-    background: var(--bg-panel);
-    padding: 2px 4px;
-    border-radius: 3px;
-    color: var(--accent);
   }
 </style>
