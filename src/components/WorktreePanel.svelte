@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import type { WorktreeInfo } from '../lib/types';
 
@@ -12,41 +11,53 @@
   } = $props();
 
   let worktrees = $state<WorktreeInfo[]>([]);
-  let secretCandidates = $state<string[]>([]);
+  let secretCandidates = $state<{ workspace: string; names: string[] } | null>(null);
+  const availableSecrets = $derived(secretCandidates?.workspace === workspacePath ? secretCandidates.names : []);
   let showCreateModal = $state(false);
 
   let newBranch = $state('task/agent-' + Math.floor(Math.random() * 1000));
   let newName = $state('task-' + Math.floor(Math.random() * 1000));
-  let copySecrets = $state(true);
+  let copySecrets = $state<string[]>([]);
   let isCreating = $state(false);
   let statusMessage = $state<string | null>(null);
 
   async function refresh() {
-    if (!workspacePath) return;
+    const workspace = workspacePath;
+    if (!workspace) return;
     try {
-      worktrees = await api.listWorktrees(workspacePath);
-      secretCandidates = await api.listSecretCandidates(workspacePath);
+      const listed = await api.listWorktrees(workspace);
+      if (workspace !== workspacePath) return;
+      worktrees = listed;
+      const names = await api.listSecretCandidates(workspace);
+      if (workspace === workspacePath) secretCandidates = { workspace, names };
     } catch (e) {
       console.error('Failed to list worktrees:', e);
     }
   }
 
-  onMount(() => {
+  function resetSecretSelection() {
+    copySecrets = [];
+  }
+
+  function setCreateOpen(open: boolean) {
+    resetSecretSelection();
+    showCreateModal = open;
+  }
+
+  $effect(() => {
+    secretCandidates = null;
+    resetSecretSelection();
     refresh();
   });
 
-  $effect(() => {
-    if (workspacePath) {
-      refresh();
-    }
-  });
-
   async function handleCreate() {
-    if (!newBranch.trim() || !newName.trim()) return;
+    if (isCreating || !newBranch.trim() || !newName.trim()) return;
+    const secretFiles = availableSecrets.filter((name) => copySecrets.includes(name));
+    resetSecretSelection();
     isCreating = true;
     statusMessage = 'Creating isolated worktree...';
     try {
-      const res = await api.createWorktree(workspacePath, newBranch.trim(), newName.trim(), copySecrets);
+      const res = await api.createWorktree(workspacePath, newBranch.trim(), newName.trim(), secretFiles);
       statusMessage = `Created worktree for branch ${res.worktree.branch}`;
       showCreateModal = false;
       await refresh();
@@ -112,7 +123,7 @@
     </div>
 
     <div class="header-actions">
-      <button class="btn-new" onclick={() => (showCreateModal = !showCreateModal)}>
+      <button class="btn-new" onclick={() => setCreateOpen(!showCreateModal)} disabled={isCreating}>
         + New Worktree
       </button>
       <button class="btn-refresh" onclick={refresh} title="Refresh">🔄</button>
@@ -130,30 +141,30 @@
       <div class="create-title">Create Isolated Task Worktree</div>
       <div class="form-group">
         <label for="branch-input">Branch Name:</label>
-        <input id="branch-input" type="text" bind:value={newBranch} placeholder="e.g. feat/new-page" />
+        <input id="branch-input" type="text" bind:value={newBranch} oninput={resetSecretSelection} disabled={isCreating} placeholder="e.g. feat/new-page" />
       </div>
 
       <div class="form-group">
         <label for="folder-input">Worktree Folder:</label>
-        <input id="folder-input" type="text" bind:value={newName} placeholder="e.g. task-auth" />
+        <input id="folder-input" type="text" bind:value={newName} oninput={resetSecretSelection} disabled={isCreating} placeholder="e.g. task-auth" />
       </div>
 
-      {#if secretCandidates.length > 0}
-        <div class="secrets-group">
-          <label class="checkbox-label">
-            <input type="checkbox" bind:checked={copySecrets} />
-            Copy secret files to isolated worktree:
-          </label>
+      {#if availableSecrets.length > 0}
+        <fieldset class="secrets-group" disabled={isCreating}>
+          <legend>Copy secret files to this worktree</legend>
           <div class="secret-tags">
-            {#each secretCandidates as sec}
-              <span class="secret-tag">🔒 {sec}</span>
+            {#each availableSecrets as sec (sec)}
+              <label class="checkbox-label">
+                <input type="checkbox" value={sec} bind:group={copySecrets} />
+                <span class="secret-tag">{sec}</span>
+              </label>
             {/each}
           </div>
-        </div>
+        </fieldset>
       {/if}
 
       <div class="modal-actions">
-        <button class="btn-cancel" onclick={() => (showCreateModal = false)}>Cancel</button>
+        <button class="btn-cancel" onclick={() => setCreateOpen(false)} disabled={isCreating}>Cancel</button>
         <button class="btn-confirm" onclick={handleCreate} disabled={isCreating}>
           {isCreating ? 'Creating...' : 'Create & Switch'}
         </button>
@@ -287,9 +298,17 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
+    margin: 0;
     padding: 6px;
+    border: 0;
     background: var(--bg-surface);
     border-radius: 4px;
+  }
+
+  .secrets-group legend {
+    color: var(--text-muted);
+    font-size: 11px;
   }
 
   .checkbox-label {
@@ -305,7 +324,6 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
-    padding-left: 20px;
   }
 
   .secret-tag {

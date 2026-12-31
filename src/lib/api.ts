@@ -129,9 +129,9 @@ export const api = {
     repoPath: string,
     branchName: string,
     worktreeName: string,
-    copySecrets: boolean
+    secretFiles: string[] = []
   ): Promise<CreateWorktreeResult> =>
-    invoke('create_worktree', { repoPath, branchName, worktreeName, copySecrets }),
+    invoke('create_worktree', { repoPath, branchName, worktreeName, secretFiles }),
 
   removeWorktree: (repoPath: string, worktreePath: string, force: boolean): Promise<void> =>
     invoke('remove_worktree', { repoPath, worktreePath, force }),
