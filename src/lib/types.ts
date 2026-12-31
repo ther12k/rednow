@@ -96,6 +96,8 @@ export interface DevServerInfo {
   generation: number;
 }
 
+export type DevServerTarget = Pick<DevServerInfo, 'id' | 'generation'>;
+
 export interface DevServerSnapshot {
   workspace_path: string;
   servers: DevServerInfo[];
@@ -119,6 +121,7 @@ export interface PtySnapshot {
   id: string;
   cwd: string | null;
   generation: number;
+    first_sequence: number;
   sequence: number;
   output: string;
 }

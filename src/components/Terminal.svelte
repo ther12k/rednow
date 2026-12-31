@@ -4,6 +4,7 @@
   import { FitAddon } from '@xterm/addon-fit';
   import { api } from '../lib/api';
   import { replayTerminalSnapshot } from '../lib/terminalReplay';
+  import type { PtyExitEvent, PtyOutputEvent } from '../lib/types';
 
   let {
     sessionId = 'term-1',
@@ -13,8 +14,6 @@
     cwd?: string;
   } = $props();
 
-  type OutputEvent = { id: string; data: string; generation: number; sequence: number };
-  type ExitEvent = { id: string; generation: number; sequence: number; exit_code: number };
   type TerminalLifecycle = 'connecting' | 'running' | 'stopping' | 'exited' | 'error';
 
   let termElement: HTMLDivElement;
@@ -31,9 +30,9 @@
   let mountedCwd = '';
   let activeGeneration: number | null = null;
   let lastSequence = 0;
-  let queuedOutput: OutputEvent[] = [];
-  let queuedExit: ExitEvent[] = [];
-  let pendingOutput = new Map<number, OutputEvent>();
+  let queuedOutput: PtyOutputEvent[] = [];
+  let queuedExit: PtyExitEvent[] = [];
+  let pendingOutput = new Map<number, PtyOutputEvent>();
   let queueOverflow = false;
   let gapTimer: ReturnType<typeof setTimeout> | null = null;
   let exitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -69,7 +68,10 @@
       showExit(waitingExit.exit_code);
       return;
     }
-    if (pendingOutput.size && !gapTimer) {
+    if (!pendingOutput.size && gapTimer) {
+      clearTimeout(gapTimer);
+      gapTimer = null;
+    } else if (pendingOutput.size && !gapTimer) {
       // If delivery was interrupted or reordered, restore the bounded backend
       // snapshot instead of displaying chunks in the wrong order.
       gapTimer = setTimeout(() => {
@@ -79,7 +81,7 @@
     }
   }
 
-  function receiveOutput(event: OutputEvent) {
+  function receiveOutput(event: PtyOutputEvent) {
     if (disposed || event.id !== mountedId) return;
     if (activeGeneration === null) {
       queuedOutput.push(event);
@@ -95,7 +97,7 @@
     if (!resyncing) drainOutput();
   }
 
-  function receiveExit(event: ExitEvent) {
+  function receiveExit(event: PtyExitEvent) {
     if (disposed || event.id !== mountedId) return;
     if (activeGeneration === null) {
       queuedExit.push(event);
@@ -115,11 +117,12 @@
 
   async function resyncOutput() {
     const generation = activeGeneration;
+    const attempt = connectAttempt;
     if (disposed || generation === null || resyncing || lifecycle === 'exited') return;
     resyncing = true;
     try {
-      const snapshot = await api.getPtySnapshot(mountedId);
-      if (disposed || activeGeneration !== generation || lifecycle === 'exited') return;
+      const snapshot = await api.getPtySnapshot(mountedId, lastSequence);
+      if (disposed || attempt !== connectAttempt || lifecycle === 'exited') return;
       if (!snapshot) {
         if (!waitingExit) showExit(null);
         return;
@@ -129,17 +132,22 @@
         showError('This terminal session was replaced. Select Restart to reconnect.');
         return;
       }
-      if (term) replayTerminalSnapshot(term, snapshot.output);
+      // These bytes have never reached xterm. Append without resetting its
+      // parser unless the bounded buffer has actually lost part of the stream.
+      if (snapshot.first_sequence > lastSequence + 1) {
+        term?.write('', () => term?.reset());
+      }
+      term?.write(snapshot.output);
       lastSequence = snapshot.sequence;
       for (const sequence of pendingOutput.keys()) {
         if (sequence <= lastSequence) pendingOutput.delete(sequence);
       }
     } catch (e) {
-      if (!disposed && activeGeneration === generation) showError(`Could not restore terminal output: ${e}`);
+      if (!disposed && attempt === connectAttempt) showError(`Could not restore terminal output: ${e}`);
     } finally {
-      resyncing = false;
-      if (!disposed && activeGeneration !== null && lifecycle !== 'exited' && lifecycle !== 'error') {
-        drainOutput();
+      if (attempt === connectAttempt) {
+        resyncing = false;
+        if (!disposed && lifecycle !== 'exited' && lifecycle !== 'error') drainOutput();
       }
     }
   }
@@ -149,6 +157,7 @@
     const attempt = ++connectAttempt;
     lifecycle = 'connecting';
     activeGeneration = null;
+    resyncing = false;
     lastSequence = 0;
     pendingOutput.clear();
     queuedOutput = [];
@@ -159,14 +168,15 @@
     if (exitTimer) clearTimeout(exitTimer);
     gapTimer = null;
     exitTimer = null;
-    term.reset();
+    term.write('', () => term?.reset());
 
     try {
+      let spawnedGeneration: number | null = null;
       let snapshot = await api.getPtySnapshot(mountedId);
       if (disposed || attempt !== connectAttempt) return;
       if (!snapshot) {
         try {
-          await api.ptySpawn(mountedId, mountedCwd || undefined, term.cols, term.rows);
+          spawnedGeneration = await api.ptySpawn(mountedId, mountedCwd || undefined, term.cols, term.rows);
         } catch (spawnError) {
           // Another view may have created the same workspace session between
           // our lookup and spawn. Attach only if it really exists now.
@@ -178,7 +188,7 @@
       }
       if (disposed || attempt !== connectAttempt) return;
       if (!snapshot) {
-        const exit = queuedExit.reduce<ExitEvent | null>(
+        const exit = queuedExit.reduce<PtyExitEvent | null>(
           (latest, event) => !latest || event.generation > latest.generation ? event : latest, null
         );
         if (exit) {
@@ -197,8 +207,13 @@
       activeGeneration = snapshot.generation;
       lastSequence = snapshot.sequence;
       sessionCwd = snapshot.cwd ?? '';
-      replayTerminalSnapshot(term, snapshot.output);
       lifecycle = 'running';
+      // The shell we just started may already be waiting for a reply.
+      if (snapshot.generation === spawnedGeneration) {
+        term.write(snapshot.output);
+      } else {
+        replayTerminalSnapshot(term, snapshot.output);
+      }
       for (const event of queuedOutput) receiveOutput(event);
       queuedOutput = [];
       const exit = queuedExit.find((event) => event.generation === activeGeneration);

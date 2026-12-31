@@ -4,7 +4,7 @@ import xterm from '@xterm/xterm';
 import { agentProviderNotice } from '../src/lib/agentProvider.ts';
 import { replayTerminalSnapshot } from '../src/lib/terminalReplay.ts';
 
-test('terminal reconnect and gap resync render history without replying to historical queries', async (t) => {
+test('terminal replay suppresses historical replies without muting adjacent live writes', async (t) => {
   const term = new xterm.Terminal();
   t.after(() => term.dispose());
   const sent = [];
@@ -16,7 +16,7 @@ test('terminal reconnect and gap resync render history without replying to histo
   assert.deepEqual(sent, []);
   assert.equal(term.buffer.active.getLine(0).translateToString(true), 'history');
 
-  // These live writes bracket an asynchronous resync, one already queued
+  // These live writes bracket an asynchronous replay, one already queued
   // and one arriving immediately afterward. Both should still get replies.
   term.write('\x1b[5n');
   replayTerminalSnapshot(term, 'restored\x1b[6n\x1b[c');

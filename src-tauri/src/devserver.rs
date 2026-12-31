@@ -87,7 +87,7 @@ struct ActiveServer {
     child: Child,
     command: String,
     phase: ServerPhase,
-    endpoint: Option<tauri::Url>,
+    endpoint: Option<Arc<tauri::Url>>,
     started: Instant,
     generation: u64,
 }
@@ -149,6 +149,7 @@ const LOG_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_LOG_LINE_BYTES: u64 = 4096;
 const MAX_LOG_HISTORIES: usize = 100;
 const MONITOR_INTERVAL: Duration = Duration::from_millis(100);
+const READY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_NOTICE: Duration = Duration::from_secs(30);
 
@@ -519,6 +520,7 @@ impl DevServerState {
         let monitor_key = key.clone();
         let monitor_events = events.clone();
         let monitor = thread::Builder::new().name("devserver-monitor".to_string()).spawn(move || {
+            let mut last_probe = Instant::now();
             loop {
                 thread::sleep(MONITOR_INTERVAL);
                 let mut registry = monitor_registry.lock().unwrap();
@@ -539,22 +541,35 @@ impl DevServerState {
                         continue;
                     }
                 }
-                if server.phase == ServerPhase::Ready { continue; }
                 if server.phase == ServerPhase::Starting && server.started.elapsed() >= STARTUP_NOTICE {
                     server.phase = ServerPhase::Unverified;
                     append_log(&mut registry, &monitor_events, &monitor_key, generation,
                         "[rednow] No listening loopback URL verified yet. Check the logs or enter a URL manually.".to_string());
                     emit_status(&monitor_events, &monitor_key, generation, ServerPhase::Unverified);
                 }
-                let endpoint = registry.servers[&monitor_key].endpoint.clone();
+                let server = &registry.servers[&monitor_key];
+                if server.phase == ServerPhase::Ready && last_probe.elapsed() < READY_PROBE_INTERVAL {
+                    continue;
+                }
+                let Some(endpoint) = server.endpoint.clone() else { continue; };
                 drop(registry);
-                let Some(endpoint) = endpoint.filter(endpoint_listens) else { continue; };
+                last_probe = Instant::now();
+                let listening = endpoint_listens(&endpoint);
                 let mut registry = monitor_registry.lock().unwrap();
                 let Some(server) = registry.servers.get_mut(&monitor_key) else { break; };
                 if server.generation != generation { break; }
-                if server.endpoint.as_ref() == Some(&endpoint) {
-                    server.phase = ServerPhase::Ready;
-                    emit_status(&monitor_events, &monitor_key, generation, ServerPhase::Ready);
+                // A new announcement can arrive while the probe is in flight.
+                if !server.endpoint.as_ref().is_some_and(|current| Arc::ptr_eq(current, &endpoint)) {
+                    continue;
+                }
+                let phase = match (listening, server.phase) {
+                    (true, _) => ServerPhase::Ready,
+                    (false, ServerPhase::Ready) => ServerPhase::Unverified,
+                    (false, phase) => phase,
+                };
+                if phase != server.phase {
+                    server.phase = phase;
+                    emit_status(&monitor_events, &monitor_key, generation, phase);
                 }
             }
         });
@@ -598,10 +613,14 @@ impl DevServerState {
                                     let mut registry = registry.lock().unwrap();
                                     if let Some(server) = registry.servers.get_mut(&output_key)
                                         && server.generation == generation
-                                        && server.phase != ServerPhase::Ready
-                                        && endpoint.is_some()
+                                        && let Some(endpoint) = endpoint
+                                        && server.endpoint.as_deref() != Some(&endpoint)
                                     {
-                                        server.endpoint = endpoint;
+                                        server.endpoint = Some(Arc::new(endpoint));
+                                        if server.phase == ServerPhase::Ready {
+                                            server.phase = ServerPhase::Unverified;
+                                            emit_status(&output_events, &output_key, generation, ServerPhase::Unverified);
+                                        }
                                     }
                                     append_log(
                                         &mut registry,
@@ -989,6 +1008,71 @@ mod tests {
         drop(listener);
         let phases: Vec<_> = statuses.lock().unwrap().iter().map(|status| status.phase).collect();
         assert_eq!(phases, vec![ServerPhase::Starting, ServerPhase::Ready, ServerPhase::Stopped]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readiness_tracks_listener_restarts_during_the_same_launcher() {
+        use std::net::TcpListener;
+
+        let dir = TestDir::new();
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let first_url = format!("http://{}/", first.local_addr().unwrap());
+        let next = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let next_address = next.local_addr().unwrap();
+        let next_url = format!("http://{next_address}/");
+        drop(next);
+
+        fs::write(dir.0.join("announce.sh"), format!(
+            "printf '%s\\n' 'Local: {first_url}'\n\
+             while [ ! -f reannounce ]; do sleep 0.05; done\n\
+             printf '%s\\n' 'Local: {next_url}'\n\
+             while [ ! -f switch_back ]; do sleep 0.05; done\n\
+             printf '%s\\n' 'Local: {first_url}'\n\
+             exec sleep 30\n"
+        )).unwrap();
+        let key = server_key(dir.0.to_str().unwrap(), "dev".into()).unwrap();
+        let state = DevServerState::default();
+        let (events, statuses) = events();
+        state.start(key.clone(), "sh announce.sh".into(), events.clone()).unwrap();
+        let info = || state.snapshot(&key.workspace).servers.remove(0);
+        wait_until(|| info().url.as_deref() == Some(first_url.as_str()));
+        let generation = info().generation;
+
+        drop(first);
+        wait_until(|| info().phase == ServerPhase::Unverified);
+        assert_eq!(info().url, None);
+
+        fs::write(dir.0.join("reannounce"), "").unwrap();
+        wait_until(|| {
+            let registry = state.registry.lock().unwrap();
+            registry.servers[&key].endpoint.as_ref().map(|url| url.as_str()) == Some(next_url.as_str())
+        });
+        assert_eq!(info().phase, ServerPhase::Unverified);
+        assert_eq!(info().url, None);
+
+        let _next = TcpListener::bind(next_address).unwrap();
+        wait_until(|| info().url.as_deref() == Some(next_url.as_str()));
+
+        // A changed announcement also withdraws the old URL while its port
+        // still listens. Only the newly announced listener can restore Ready.
+        fs::write(dir.0.join("switch_back"), "").unwrap();
+        wait_until(|| info().phase == ServerPhase::Unverified);
+        assert_eq!(info().url, None);
+        state.stop(&key, generation, &events).unwrap();
+        let statuses = statuses.lock().unwrap();
+        assert!(statuses.iter().all(|status| status.generation == generation));
+        assert_eq!(
+            statuses.iter().map(|status| status.phase).collect::<Vec<_>>(),
+            vec![
+                ServerPhase::Starting,
+                ServerPhase::Ready,
+                ServerPhase::Unverified,
+                ServerPhase::Ready,
+                ServerPhase::Unverified,
+                ServerPhase::Stopped,
+            ],
+        );
     }
 
     #[test]

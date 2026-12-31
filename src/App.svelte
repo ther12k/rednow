@@ -3,7 +3,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { api } from './lib/api';
   import { startCaptureTracking } from './lib/captureState.svelte';
-  import type { AgentRuntimeSnapshot, FileEntry, PaletteCommand } from './lib/types';
+  import type { AgentRuntimeSnapshot, DevServerTarget, FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
   import AgentStudio, { hasPendingOrUnsentDrafts, queueAgentDraft } from './components/AgentStudio.svelte';
@@ -57,7 +57,7 @@
   let showTerminal = $state(false);
   let showAgentStudio = $state(true);
   let showPreview = $state(false);
-  let previewUrl = $state('');
+  let previewServer = $state<DevServerTarget | null>(null);
   let paletteOpen = $state(false);
   let showClone = $state(false);
   let cloneUrl = $state('');
@@ -127,7 +127,7 @@
         activeFilePath = null;
         showNewEntryInput = null;
         newEntryName = '';
-        previewUrl = '';
+        previewServer = null;
         showPreview = false;
       }
       workspacePath = next.path;
@@ -692,8 +692,8 @@
           {:else if activeTab === 'servers'}
             <DevServerPanel
               {workspacePath}
-              onPreviewUrl={(url) => {
-                previewUrl = url;
+              onPreviewServer={(server) => {
+                previewServer = server;
                 showPreview = true;
               }}
             />
@@ -763,7 +763,7 @@
 
         {#if showPreview}
           <div class="preview-pane">
-            <PreviewPanel {workspacePath} initialUrl={previewUrl} onReviewBrief={stageReviewBrief} />
+            <PreviewPanel {workspacePath} requestedServer={previewServer} onReviewBrief={stageReviewBrief} />
           </div>
         {/if}
       </div>

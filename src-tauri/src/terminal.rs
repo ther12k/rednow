@@ -145,6 +145,7 @@ pub struct TerminalSnapshot {
     pub id: String,
     pub cwd: Option<String>,
     pub generation: u64,
+    pub first_sequence: u64,
     pub sequence: u64,
     pub output: String,
 }
@@ -379,7 +380,7 @@ impl TerminalState {
         rows: u16,
         cmd: CommandBuilder,
         events: TerminalEvents,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         if id.trim().is_empty() {
             return Err("PTY id cannot be empty".to_string());
         }
@@ -557,7 +558,7 @@ impl TerminalState {
             let _ = self.kill(&id, generation, &events);
             return Err(format!("Failed to read PTY output: {e}"));
         }
-        Ok(())
+        Ok(generation)
     }
 
     fn write(&self, id: &str, generation: u64, data: String) -> Result<(), String> {
@@ -595,13 +596,29 @@ impl TerminalState {
     }
 
     fn snapshot(&self, id: &str) -> Option<TerminalSnapshot> {
+        self.output_since(id, 0)
+    }
+
+    fn output_since(&self, id: &str, after_sequence: u64) -> Option<TerminalSnapshot> {
         let registry = self.registry.lock().unwrap();
-        registry.sessions.get(id).map(|session| TerminalSnapshot {
-            id: id.to_string(),
-            cwd: session.cwd.clone(),
-            generation: session.generation,
-            sequence: session.sequence,
-            output: session.output.iter().map(String::as_str).collect(),
+        registry.sessions.get(id).map(|session| {
+            // The retained output is a contiguous suffix of the session stream.
+            let start = session.sequence + 1 - session.output.len() as u64;
+            let first_sequence = after_sequence
+                .min(session.sequence)
+                .saturating_add(1)
+                .max(start);
+            TerminalSnapshot {
+                id: id.to_string(),
+                cwd: session.cwd.clone(),
+                generation: session.generation,
+                first_sequence,
+                sequence: session.sequence,
+                output: session.output.iter()
+                    .skip((first_sequence - start) as usize)
+                    .map(String::as_str)
+                    .collect(),
+            }
         })
     }
 
@@ -633,7 +650,7 @@ pub fn pty_spawn(
     cwd: Option<String>,
     cols: u16,
     rows: u16,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let shell = if cfg!(target_os = "windows") {
         "powershell.exe".to_string()
     } else {
@@ -711,8 +728,12 @@ pub fn list_pty_sessions(state: tauri::State<TerminalState>) -> Vec<String> {
 pub fn get_pty_snapshot(
     state: tauri::State<TerminalState>,
     id: String,
+    after_sequence: Option<u64>,
 ) -> Option<TerminalSnapshot> {
-    state.snapshot(&id)
+    match after_sequence {
+        Some(sequence) => state.output_since(&id, sequence),
+        None => state.snapshot(&id),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -867,7 +888,7 @@ mod tests {
                 None,
                 80,
                 24,
-                shell("printf 'hello-pty\\n'; sleep 1; exit 7"),
+                shell("printf 'hello-pty\\n'; read -r line; printf 'new-pty\\n'; read -r line; exit 7"),
                 events,
             )
             .unwrap();
@@ -877,8 +898,18 @@ mod tests {
                 .is_some_and(|snapshot| snapshot.output.contains("hello-pty"))
         });
         let snapshot = state.snapshot("test").unwrap();
-        assert!(snapshot.sequence > 0);
+        assert!(snapshot.sequence >= snapshot.first_sequence);
         assert!(snapshot.output.contains("hello-pty"));
+        state.write("test", snapshot.generation, "\n".into()).unwrap();
+        wait_until(|| {
+            state.output_since("test", snapshot.sequence)
+                .is_some_and(|suffix| suffix.output.contains("new-pty"))
+        });
+        let suffix = state.output_since("test", snapshot.sequence).unwrap();
+        assert_eq!(suffix.generation, snapshot.generation);
+        assert_eq!(suffix.first_sequence, snapshot.sequence + 1);
+        assert!(!suffix.output.contains("hello-pty"));
+        state.write("test", snapshot.generation, "\n".into()).unwrap();
         wait_until(|| !exits.lock().unwrap().is_empty());
         assert!(state.snapshot("test").is_none());
         let exit = exits.lock().unwrap()[0].clone();

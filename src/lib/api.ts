@@ -179,7 +179,7 @@ export const api = {
     listen('devserver:status', (event) => callback(event.payload as DevServerStatusEvent)),
 
   // Terminal PTY
-  ptySpawn: (id: string, cwd?: string, cols?: number, rows?: number): Promise<void> =>
+  ptySpawn: (id: string, cwd?: string, cols?: number, rows?: number): Promise<number> =>
     invoke('pty_spawn', { id, cwd, cols: cols || 80, rows: rows || 24 }),
 
   ptyWrite: (id: string, data: string, generation: number): Promise<void> =>
@@ -194,8 +194,8 @@ export const api = {
   listPtySessions: (): Promise<string[]> =>
     invoke('list_pty_sessions'),
 
-  getPtySnapshot: (id: string): Promise<PtySnapshot | null> =>
-    invoke('get_pty_snapshot', { id }),
+  getPtySnapshot: (id: string, afterSequence?: number): Promise<PtySnapshot | null> =>
+    invoke('get_pty_snapshot', { id, afterSequence }),
 
   onPtyOutput: (callback: (payload: PtyOutputEvent) => void): Promise<UnlistenFn> =>
     listen('pty:output', (event) => callback(event.payload as PtyOutputEvent)),

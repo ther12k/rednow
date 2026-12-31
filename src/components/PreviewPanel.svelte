@@ -1,30 +1,35 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { DevServerInfo } from '../lib/types';
+  import type { DevServerInfo, DevServerTarget } from '../lib/types';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { captureState } from '../lib/captureState.svelte';
   import CaptureInspector from './CaptureInspector.svelte';
   let {
     workspacePath = '',
-    initialUrl = '',
+    requestedServer = null,
     onReviewBrief,
   }: {
     workspacePath: string;
-    initialUrl?: string;
+    requestedServer?: DevServerTarget | null;
     onReviewBrief: (workspace: string, brief: string) => void;
   } = $props();
 
   let readyServers = $state<DevServerInfo[]>([]);
-  // Navigation state starts empty; the initialUrl effect below drives the first load
   let urlInput = $state('');
-  let currentUrl = $state('');
   let iframeKey = $state(0);
   let viewport = $state<'full' | 1440 | 390>('full');
 
-  // Navigation stack we control (cross-origin iframes hide their own history)
-  let history = $state<string[]>([]);
+  type PreviewTarget = { url: string } | DevServerTarget;
+  let history = $state<PreviewTarget[]>([]);
   let historyIndex = $state(-1);
+  const target = $derived(history[historyIndex]);
+  const currentUrl = $derived.by(() => {
+    const entry = target;
+    if (!entry) return '';
+    if ('url' in entry) return entry.url;
+    return readyServers.find((server) => server.id === entry.id && server.generation === entry.generation)?.url ?? '';
+  });
 
   let unlistenStatus: UnlistenFn | null = null;
   let unlistenGit: UnlistenFn | null = null;
@@ -126,36 +131,38 @@
       serverWorkspace = snapshot.workspace_path;
       readyServers = snapshot.servers.filter((server) => server.phase === 'ready' && server.url);
     } catch (error) {
-      if (!disposed && request === serverSnapshotRequestId) {
+      if (!disposed && request === serverSnapshotRequestId && path === workspacePath) {
+        readyServers = [];
         console.error('Failed to load dev server status:', error);
       }
     }
   }
 
-  function navigate(url: string, pushHistory = true) {
+  function openTarget(next: PreviewTarget) {
+    history = [...history.slice(0, historyIndex + 1), next];
+    historyIndex = history.length - 1;
+    iframeKey++;
+  }
+
+  function navigate(url: string) {
     const trimmed = url.trim();
     if (!trimmed) return;
     const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-    if (pushHistory) {
-      history = [...history.slice(0, historyIndex + 1), normalized];
-      historyIndex = history.length - 1;
-    }
-    currentUrl = normalized;
+    openTarget({ url: normalized });
     urlInput = normalized;
-    iframeKey++;
   }
 
   function goBack() {
     if (historyIndex > 0) {
       historyIndex--;
-      navigate(history[historyIndex], false);
+      iframeKey++;
     }
   }
 
   function goForward() {
     if (historyIndex < history.length - 1) {
       historyIndex++;
-      navigate(history[historyIndex], false);
+      iframeKey++;
     }
   }
 
@@ -164,8 +171,8 @@
   }
 
   function onServerSelect(id: string) {
-    const url = readyServers.find((server) => server.id === id)?.url;
-    if (url) navigate(url);
+    const server = readyServers.find((server) => server.id === id);
+    if (server) openTarget({ id, generation: server.generation });
   }
 
   async function retainListener(
@@ -186,6 +193,10 @@
       if (!(await retainListener(
         () => api.onDevServerStatus((payload) => {
           if (disposed || (serverWorkspace && payload.workspace_path !== serverWorkspace)) return;
+          if (payload.phase !== 'ready') {
+            readyServers = readyServers.filter((server) =>
+              server.id !== payload.id || server.generation !== payload.generation);
+          }
           void loadServerStatus(workspacePath);
         }),
         (unlisten) => (unlistenStatus = unlisten)
@@ -213,6 +224,10 @@
     clearReloadTimer();
     if (unlistenStatus) unlistenStatus();
     if (unlistenGit) unlistenGit();
+  });
+
+  $effect.pre(() => {
+    urlInput = currentUrl;
   });
 
   $effect.pre(() => {
@@ -277,10 +292,11 @@
     }
   });
 
-  // Follow external navigation requests (e.g. the Servers tab Preview button)
+  // Track the launcher generation, not its current port, for managed previews.
   $effect(() => {
-    if (initialUrl) {
-      untrack(() => navigate(initialUrl));
+    if (requestedServer) {
+      const { id, generation } = requestedServer;
+      untrack(() => openTarget({ id, generation }));
     }
   });
 </script>
@@ -477,6 +493,8 @@
       {#key iframeKey}
         <iframe src={currentUrl} title="App preview"></iframe>
       {/key}
+    {:else if target && 'id' in target}
+      <div class="preview-empty" role="status">Preview URL not verified for {target.id}.</div>
     {:else}
       <div class="preview-empty">
         <div class="empty-icon">🌐</div>

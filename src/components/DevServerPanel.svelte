@@ -1,14 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
-  import type { DevServerConfig, DevServerInfo } from '../lib/types';
+  import type { DevServerConfig, DevServerInfo, DevServerTarget } from '../lib/types';
 
   let {
     workspacePath = '',
-    onPreviewUrl,
+    onPreviewServer,
   }: {
     workspacePath: string;
-    onPreviewUrl?: (url: string) => void;
+    onPreviewServer?: (server: DevServerTarget) => void;
   } = $props();
 
   let configs = $state<DevServerConfig[]>([]);
@@ -235,9 +235,11 @@
     notices = [];
   }
 
-  function openPreview(url: string) {
-    if (onPreviewUrl) onPreviewUrl(url);
-    else api.openExternalUrl(url).catch((err) => console.error('Failed to open external preview:', err));
+  function openPreview(id: string) {
+    const server = runningServers[id];
+    if (server?.phase !== 'ready' || !server.url) return;
+    if (onPreviewServer) onPreviewServer({ id, generation: server.generation });
+    else api.openExternalUrl(server.url).catch((err) => console.error('Failed to open external preview:', err));
   }
 </script>
 
@@ -268,9 +270,8 @@
 
           <div class="card-actions">
             {#if server}
-              {@const url = server.url}
-              {#if url}
-                <button class="btn-preview" onclick={() => openPreview(url)}>🌐 Preview</button>
+              {#if server.phase === 'ready' && server.url}
+                <button class="btn-preview" onclick={() => openPreview(server.id)}>🌐 Preview</button>
               {/if}
               <button class="btn-stop" disabled={!!pending[cfg.label]} onclick={() => stopServer(cfg)}>
                 ⏹ Stop
