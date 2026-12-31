@@ -1,4 +1,4 @@
-use crate::craft::craft_mcp_config;
+use crate::craft::craft_mcp_config_cancellable;
 use crate::db::DbState;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -785,7 +785,7 @@ where
     }
 
     // Attach craft-anything's RE tools (320 tools) as an MCP server when installed.
-    if let Some(craft_mcp) = craft_mcp_config(workspace) {
+    if let Some(craft_mcp) = craft_mcp_config_cancellable(workspace, cancel_flag.as_ref()) {
         let cm = craft_mcp.clone();
         cmd.arg("--mcp-config").arg(&cm).arg("--strict-mcp-config");
         emit_chunk("[craft-anything RE tools attached via MCP]\n", false);

@@ -25,6 +25,7 @@ import type {
   AgentModelInfo,
   AgentApprovalRequest,
   AgentRuntimeSnapshot,
+  CraftRuntimeSnapshot,
   CraftInfo,
   CraftLogEvent,
   CraftStatusEvent,
@@ -298,6 +299,9 @@ export const api = {
 
   craftToolStop: (id: string): Promise<void> =>
     invoke('craft_tool_stop', { id }),
+
+  getCraftRuntimeSnapshot: (): Promise<CraftRuntimeSnapshot> =>
+    invoke('craft_runtime_snapshot'),
 
   craftListCommands: (): Promise<string[]> =>
     invoke('craft_list_commands'),

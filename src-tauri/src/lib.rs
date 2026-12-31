@@ -96,6 +96,7 @@ pub fn run() {
             craft::detect_craft_anything,
             craft::craft_tool_run,
             craft::craft_tool_stop,
+            craft::craft_runtime_snapshot,
             craft::craft_list_commands,
             craft::preview_capture,
             // Database commands

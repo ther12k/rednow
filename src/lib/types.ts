@@ -221,6 +221,11 @@ export interface MemoryNote {
 }
 
 // Craft Anything RE engine
+export interface CraftRuntimeSnapshot {
+  active_tool_count: number;
+  capturing: boolean;
+}
+
 export interface CraftInfo {
   installed: boolean;
   path: string | null;
