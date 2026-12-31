@@ -13,6 +13,7 @@ use agent::AgentState;
 use craft::CraftState;
 use devserver::DevServerState;
 use git::GitWatchState;
+use tauri::Manager;
 use terminal::TerminalState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -120,6 +121,14 @@ pub fn run() {
             db::memory_update_note,
             db::memory_delete_note,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<AgentState>().shutdown();
+                app.state::<CraftState>().shutdown();
+                app.state::<DevServerState>().shutdown();
+                app.state::<TerminalState>().shutdown();
+            }
+        });
 }

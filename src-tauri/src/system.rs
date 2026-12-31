@@ -48,8 +48,7 @@ pub fn reveal_in_file_manager(path: String) -> Result<(), String> {
         c
     };
 
-    spawn_and_reap(cmd)
-        .map_err(|e| format!("Failed to reveal {}: {}", dir.display(), e))?;
+    spawn_and_reap(cmd).map_err(|e| format!("Failed to reveal {}: {}", dir.display(), e))?;
     Ok(())
 }
 

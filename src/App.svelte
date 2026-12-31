@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { api } from './lib/api';
   import { startCaptureTracking } from './lib/captureState.svelte';
-  import type { FileEntry, PaletteCommand } from './lib/types';
+  import type { AgentRuntimeSnapshot, FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
-  import AgentStudio from './components/AgentStudio.svelte';
+  import AgentStudio, { hasPendingOrUnsentDrafts } from './components/AgentStudio.svelte';
   import GitStatusPanel from './components/GitStatusPanel.svelte';
   import WorktreePanel from './components/WorktreePanel.svelte';
   import DevServerPanel from './components/DevServerPanel.svelte';
@@ -136,12 +137,135 @@
     }
   }
 
+  async function settleAgentForClose(runId: string): Promise<AgentRuntimeSnapshot | null> {
+    const deadline = Date.now() + 4000;
+    async function withinDeadline<T>(promise: Promise<T>): Promise<T | null> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())); }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    try {
+      // The run may have completed between the snapshot and cancellation.
+      const cancelled = await withinDeadline(api.cancelAgent(runId).then(() => true, () => true));
+      if (!cancelled) return null;
+      while (Date.now() < deadline) {
+        const state = await withinDeadline(api.getAgentRuntimeState());
+        if (!state || state.active?.run_id !== runId) return state;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    } catch (error) {
+      console.error('Failed to settle agent before closing:', error);
+    }
+    return null;
+  }
+
   onMount(() => {
     let disposed = false;
+    let unlistenClose: (() => void) | undefined;
 
     // Capture completion is app-scoped: closing the Preview pane mid-capture
     // must not lose the result.
     startCaptureTracking((handler) => api.onPreviewCapture(handler));
+
+    let checkingClose = false;
+    void getCurrentWindow().onCloseRequested(async (event) => {
+      if (checkingClose) {
+        event.preventDefault();
+        return;
+      }
+      checkingClose = true;
+      try {
+        if (openTabs.some((tab) => tab.isSaving)) {
+          event.preventDefault();
+          showToast('Wait for the current save to finish before closing.');
+          return;
+        }
+        const [terminals, servers, agent, craft] = await Promise.allSettled([
+          api.listPtySessions(),
+          api.listDevServerSnapshots(),
+          api.getAgentRuntimeState(),
+          api.getCraftRuntimeSnapshot(),
+        ]);
+        if (openTabs.some((tab) => tab.isSaving)) {
+          event.preventDefault();
+          showToast('Wait for the current save to finish before closing.');
+          return;
+        }
+        const warnings: string[] = [];
+        const dirtyCount = openTabs.filter((tab) => tab.isDirty).length;
+        if (dirtyCount) warnings.push(`${dirtyCount} file(s) have unsaved changes.`);
+        if (hasPendingOrUnsentDrafts()) warnings.push('Unsent agent prompts will be lost.');
+        if (terminals.status === 'fulfilled' && terminals.value.length) {
+          warnings.push(`${terminals.value.length} terminal session(s) will be ended; detached jobs may continue.`);
+        }
+        if (servers.status === 'fulfilled') {
+          const count = servers.value.reduce((total, workspace) => total + workspace.servers.length, 0);
+          if (count) warnings.push(`${count} development server(s) will be stopped; detached jobs may continue.`);
+        }
+        if (agent.status === 'fulfilled') {
+          if (agent.value.active) warnings.push('The active agent run will be stopped; detached jobs may continue.');
+          if (agent.value.active?.persistence_error || agent.value.unsaved.some((run) => run.persistence_error)) {
+            warnings.push('Some agent output has not been saved and may be lost.');
+          }
+        }
+        if (craft.status === 'fulfilled') {
+          if (craft.value.active_tool_count) {
+            warnings.push(`${craft.value.active_tool_count} Craft tool(s) will be stopped; subprocesses may continue.`);
+          }
+          if (craft.value.capturing) warnings.push('The active preview capture will be stopped; subprocesses may continue.');
+        }
+        if (terminals.status === 'rejected' || servers.status === 'rejected' || agent.status === 'rejected' || craft.status === 'rejected') {
+          warnings.push('Some running sessions could not be checked and may be stopped.');
+        }
+        if (warnings.length && !confirm(`${warnings.join('\n')}\n\nClose Rednow?`)) {
+          event.preventDefault();
+          return;
+        }
+        const confirmedDirty = new Map(openTabs.filter((tab) => tab.isDirty).map((tab) => [tab.path, tab.content]));
+        const confirmedDrafts = hasPendingOrUnsentDrafts();
+        if (agent.status === 'fulfilled' && agent.value.active) {
+          const settled = await settleAgentForClose(agent.value.active.run_id);
+          if (settled?.active) {
+            event.preventDefault();
+            showToast('Another agent run started while closing. Review it before closing.');
+            return;
+          }
+          const message = !settled
+            ? 'Could not confirm that the agent stopped and its output was saved. Close anyway?'
+            : settled.unsaved.some((run) => run.persistence_error)
+              ? 'Some agent output could not be saved and will be lost. Close anyway?'
+              : null;
+          if (message && !confirm(message)) {
+            event.preventDefault();
+            showAgentStudio = true;
+            showToast('Rednow remains open so you can review the agent output.');
+            return;
+          }
+        }
+        if (openTabs.some((tab) => tab.isSaving)) {
+          event.preventDefault();
+          showToast('Wait for the current save to finish before closing.');
+          return;
+        }
+        const newEdits = openTabs.some((tab) => tab.isDirty && confirmedDirty.get(tab.path) !== tab.content);
+        const newDrafts = !confirmedDrafts && hasPendingOrUnsentDrafts();
+        if ((newEdits || newDrafts) && !confirm('New unsaved changes appeared while closing. Discard them and close?')) {
+          event.preventDefault();
+        }
+      } finally {
+        checkingClose = false;
+      }
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenClose = unlisten;
+    }).catch((error) => console.error('Failed to enable close protection:', error));
 
     void api.getRecentWorkspaces().then((recents) => {
       if (!disposed && workspaceRequest === 0 && !workspaceInput && recents.length) {
@@ -151,6 +275,7 @@
 
     return () => {
       disposed = true;
+      unlistenClose?.();
     };
   });
 
