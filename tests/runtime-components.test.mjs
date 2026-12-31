@@ -465,6 +465,41 @@ test('Terminal restart cannot send a reply from an old xterm write to the new sh
   assert.equal(terminal.line(), 'new');
 });
 
+test('Terminal restart clears an incomplete OSC before rendering the new shell', async (t) => {
+  const oldGeneration = generation - 1;
+  let current = oldGeneration;
+  const terminal = mountTerminal(t, () => {
+    if (current === null) return null;
+    if (current === oldGeneration) return { ...snapshot(1, ['old']), generation: oldGeneration };
+    return snapshot(1, ['new$ ']);
+  }, {
+    getCursor: () => ({ generation: current ?? generation, sequence: current === oldGeneration ? 1 : 0 }),
+    spawn: () => {
+      assert.equal(current, null);
+      current = generation;
+      return generation;
+    },
+  });
+  await terminal.ready;
+  await emitOutput(2, '\x1b]0;', oldGeneration);
+  await terminal.flush();
+  current = null;
+  await emitExit(2, 7, oldGeneration);
+  assert.equal(terminal.status(), 'exited');
+
+  terminal.restart();
+  await waitFor(() => terminal.status() === 'running');
+  await terminal.flush();
+  const prompt = terminal.line();
+  await emitOutput(2, 'live\x1b[6n');
+  await terminal.flush();
+  assert.deepEqual({ prompt, line: terminal.line(), replies: terminal.sent }, {
+    prompt: 'new$ ',
+    line: 'new$ live',
+    replies: [[id, '\x1b[1;10R', generation]],
+  });
+});
+
 test('Preview withdraws a lost endpoint and follows only the verified replacement', async (t) => {
   const server = { id: 'dev', generation, command: 'npm run dev' };
   const firstUrl = 'http://127.0.0.1:5100/';

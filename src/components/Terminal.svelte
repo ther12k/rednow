@@ -197,10 +197,9 @@
     gapTimer = null;
     exitTimer = null;
     const reset = new Promise<void>((done) => {
-      term?.write('', () => {
-        if (isCurrent()) term?.reset();
-        done();
-      });
+      // xterm's reset() leaves the escape parser mid-sequence. Cancel any
+      // partial sequence, then issue RIS in the same queue as the old writes.
+      term?.write('\x18\x1bc', done);
     });
 
     try {
