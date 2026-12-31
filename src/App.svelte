@@ -6,7 +6,7 @@
   import type { AgentRuntimeSnapshot, FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
-  import AgentStudio, { hasPendingOrUnsentDrafts, queueReviewBrief } from './components/AgentStudio.svelte';
+  import AgentStudio, { hasPendingOrUnsentDrafts, queueAgentDraft } from './components/AgentStudio.svelte';
   import GitStatusPanel from './components/GitStatusPanel.svelte';
   import WorktreePanel from './components/WorktreePanel.svelte';
   import DevServerPanel from './components/DevServerPanel.svelte';
@@ -25,7 +25,6 @@
   let workspaceVersion = 0;
   let fileTree = $state<FileEntry[]>([]);
   let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory'>('files');
-  let agentPrompt = $state('');
 
   // Editor State
   interface OpenTab {
@@ -84,9 +83,14 @@
 
   function stageReviewBrief(workspace: string, brief: string) {
     if (!workspace || workspace !== workspacePath || !brief) return;
-    queueReviewBrief(workspace, brief);
-    showAgentStudio = true;
+    stageAgentDraft(brief);
     showToast('Review brief queued in Agent Studio.');
+  }
+
+  function stageAgentDraft(text: string) {
+    if (!workspacePath || !text.trim()) return;
+    queueAgentDraft(workspacePath, text);
+    showAgentStudio = true;
   }
 
   $effect(() => {
@@ -125,7 +129,6 @@
         newEntryName = '';
         previewUrl = '';
         showPreview = false;
-        agentPrompt = '';
       }
       workspacePath = next.path;
       workspaceInput = next.path;
@@ -695,19 +698,11 @@
               }}
             />
           {:else if activeTab === 'figma'}
-            <FigmaPanel
-              onSendPrompt={(p) => {
-                agentPrompt = p;
-                showAgentStudio = true;
-              }}
-            />
+            <FigmaPanel onSendPrompt={stageAgentDraft} />
           {:else if activeTab === 'craft'}
             <CraftPanel
               {workspacePath}
-              onSendPrompt={(p) => {
-                agentPrompt = p;
-                showAgentStudio = true;
-              }}
+              onSendPrompt={stageAgentDraft}
             />
           {:else if activeTab === 'memory'}
             {#key workspacePath}
@@ -798,7 +793,7 @@
     <!-- Right Sidebar: Agent Studio -->
     {#if showAgentStudio}
       <aside class="agent-panel">
-        <AgentStudio {workspacePath} externalPrompt={agentPrompt} />
+        <AgentStudio {workspacePath} />
       </aside>
     {/if}
   </div>

@@ -1,7 +1,6 @@
 use crate::craft::craft_mcp_config_cancellable;
 use crate::db::DbState;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -17,6 +16,17 @@ pub struct AgentProviderInfo {
     pub installed: bool,
     pub path: Option<String>,
     pub version: Option<String>,
+    pub unavailable_reason: Option<String>,
+}
+
+const CODEX_UNAVAILABLE: &str = "This build does not support Codex turns";
+
+fn supported_provider(provider: &str) -> Result<(), &'static str> {
+    match provider {
+        "Claude Code" | "Rednow Assistant" => Ok(()),
+        "OpenAI Codex" => Err(CODEX_UNAVAILABLE),
+        _ => Err("Unknown agent provider"),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -192,7 +202,7 @@ fn set_pending_approval(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn detect_agent_providers() -> Vec<AgentProviderInfo> {
     let mut providers = Vec::new();
 
@@ -221,6 +231,7 @@ pub fn detect_agent_providers() -> Vec<AgentProviderInfo> {
             installed,
             path,
             version,
+            unavailable_reason: supported_provider(name).err().map(str::to_string),
         });
     }
 
@@ -481,6 +492,7 @@ pub fn agent_run_prompt(
     {
         return Err("Run, conversation, workspace, prompt and provider are required".into());
     }
+    supported_provider(&provider)?;
 
     // Keep the slot locked through the transaction: deleting the conversation
     // or starting another worker cannot race the initial message writes.
@@ -595,12 +607,6 @@ pub fn agent_run_prompt(
                     &app_handle, &db, &run_id, &conversation_id, &workspace, &full_prompt,
                     saved_session, model, &emit_chunk, &emit_plan, &cancel_flag, active_run.clone(),
                 )
-            } else if provider == "OpenAI Codex" {
-                emit_chunk(
-                    "Codex integration is unavailable: this build does not implement a supported app-server turn protocol. No Codex turn was started.\n",
-                    false,
-                );
-                RunOutcome::Failed
             } else {
                 run_local_assistant(
                     &app_handle, &run_id, &workspace, &prompt, &emit_chunk, &emit_plan,
@@ -887,15 +893,11 @@ where
     let run_id_owned = run_id.to_string();
     let conv_id = conversation_id.to_string();
     let db = db.inner();
-    let provider_failed = Cell::new(false);
+    let mut transcript = ClaudeTranscript::default();
     let mut process_line = |line: &str| {
         if let Ok(event) = serde_json::from_str::<serde_json::Value>(line) {
-            if event.get("type").and_then(|value| value.as_str()) == Some("result")
-                && event.get("is_error").and_then(|value| value.as_bool()) == Some(true)
-            {
-                provider_failed.set(true);
-            }
-            process_claude_event(&event, app, &run_id_owned, &conv_id, db, &emit_chunk);
+            transcript.accept(&event, |text| emit_chunk(text, false));
+            save_claude_session(&event, app, &run_id_owned, &conv_id, db, &emit_chunk);
         }
     };
 
@@ -1071,8 +1073,13 @@ where
         return RunOutcome::Failed;
     }
     match exit_status {
-        Some(status) if status.success() && provider_failed.get() => {
-            emit_chunk("\n[Claude reported an error]\n", false);
+        Some(status) if status.success() && transcript.terminal != Some(RunOutcome::Completed) => {
+            let reason = if transcript.terminal == Some(RunOutcome::Failed) {
+                "Claude reported an error or an invalid terminal result"
+            } else {
+                "Claude exited without a terminal result"
+            };
+            emit_chunk(&format!("\n[{reason}]\n"), false);
             RunOutcome::Failed
         }
         Some(status) if status.success() => {
@@ -1105,7 +1112,49 @@ where
     }
 }
 
-fn process_claude_event(
+#[derive(Default)]
+struct ClaudeTranscript {
+    has_assistant_text: bool,
+    terminal: Option<RunOutcome>,
+}
+
+impl ClaudeTranscript {
+    fn accept(&mut self, event: &serde_json::Value, mut emit: impl FnMut(&str)) {
+        match event["type"].as_str() {
+            Some("assistant") if self.terminal.is_none() => {
+                if let Some(parts) = event.pointer("/message/content").and_then(|value| value.as_array()) {
+                    for part in parts {
+                        if part["type"].as_str() == Some("text")
+                            && let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
+                        {
+                            self.has_assistant_text = true;
+                            emit(text);
+                        }
+                    }
+                }
+            }
+            Some("result") => {
+                let text = event["result"].as_str();
+                if self.terminal.is_some()
+                    || event["subtype"].as_str() != Some("success")
+                    || event["is_error"].as_bool() != Some(false)
+                    || text.is_none()
+                {
+                    self.terminal = Some(RunOutcome::Failed);
+                } else {
+                    self.terminal = Some(RunOutcome::Completed);
+                    // The result recaps the assistant output in stream-json.
+                    if !self.has_assistant_text {
+                        emit(text.unwrap());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn save_claude_session(
     event: &serde_json::Value,
     app: &AppHandle,
     run_id: &str,
@@ -1144,25 +1193,6 @@ fn process_claude_event(
                         serde_json::json!({ "run_id": run_id, "session_id": session_id }),
                     );
                 }
-            }
-        }
-        "assistant" => {
-            if let Some(content) = event
-                .pointer("/message/content")
-                .and_then(|value| value.as_array())
-            {
-                for part in content {
-                    if part.get("type").and_then(|value| value.as_str()) == Some("text") {
-                        if let Some(text) = part.get("text").and_then(|value| value.as_str()) {
-                            emit_chunk(text, false);
-                        }
-                    }
-                }
-            }
-        }
-        "result" => {
-            if let Some(text) = event.get("result").and_then(|value| value.as_str()) {
-                emit_chunk(text, false);
             }
         }
         _ => {}
@@ -1260,14 +1290,14 @@ where
     G: Fn(Vec<(&str, &str, &str)>),
 {
     emit_plan(vec![
-        ("study", "Study workspace", "active"),
-        ("build", "Prepare action", "pending"),
-        ("check", "Await approval", "pending"),
-        ("ready", "Deliver result", "pending"),
+        ("study", "Read prompt", "active"),
+        ("build", "Classify simulated action", "pending"),
+        ("check", "Simulation approval", "pending"),
+        ("ready", "Finish simulation", "pending"),
     ]);
 
     emit_chunk(
-        &format!("Inspecting workspace at `{}`...\n", workspace),
+        "Simulation only. No files are inspected or changed, and no commands are run.\n",
         false,
     );
     thread::sleep(std::time::Duration::from_millis(300));
@@ -1278,10 +1308,10 @@ where
     }
 
     emit_plan(vec![
-        ("study", "Study workspace", "done"),
-        ("build", "Prepare action", "active"),
-        ("check", "Await approval", "pending"),
-        ("ready", "Deliver result", "pending"),
+        ("study", "Read prompt", "done"),
+        ("build", "Classify simulated action", "active"),
+        ("check", "Simulation approval", "pending"),
+        ("ready", "Finish simulation", "pending"),
     ]);
 
     let kind = classify_prompt_kind(prompt);
@@ -1294,32 +1324,32 @@ where
         match policy.as_deref() {
             Some("allow") => {
                 emit_chunk(
-                    &format!("✓ '{}' actions are pre-allowed for this workspace.\n", kind),
+                    &format!("Saved preference allows simulated '{kind}' actions in this workspace.\n"),
                     false,
                 );
             }
             Some("refuse") => {
                 emit_chunk(
                     &format!(
-                        "✕ '{}' actions are refused for this workspace (policy). Operation aborted safely.",
+                        "Saved preference denies simulated '{}' actions in this workspace.",
                         kind
                     ),
                     true,
                 );
                 emit_plan(vec![
-                    ("study", "Study workspace", "done"),
-                    ("build", "Prepare action", "done"),
-                    ("check", "Await approval", "done"),
-                    ("ready", "Deliver result", "pending"),
+                    ("study", "Read prompt", "done"),
+                    ("build", "Classify simulated action", "done"),
+                    ("check", "Simulation approval", "done"),
+                    ("ready", "Finish simulation", "pending"),
                 ]);
                 return RunOutcome::Completed;
             }
             _ => {
                 emit_plan(vec![
-                    ("study", "Study workspace", "done"),
-                    ("build", "Prepare action", "done"),
-                    ("check", "Await approval", "active"),
-                    ("ready", "Deliver result", "pending"),
+                    ("study", "Read prompt", "done"),
+                    ("build", "Classify simulated action", "done"),
+                    ("check", "Simulation approval", "active"),
+                    ("ready", "Finish simulation", "pending"),
                 ]);
 
                 // Never reuse a live request key: a collision would overwrite
@@ -1357,8 +1387,8 @@ where
                     workspace: workspace.to_string(),
                     kind: kind.to_string(),
                     tool_name: kind.to_string(),
-                    description: format!("Agent requests a '{}' action for: \"{}\"", kind, prompt),
-                    details: format!("Target workspace: {}", workspace),
+                    description: format!("Simulate a '{kind}' action for: \"{prompt}\""),
+                    details: "This decision does not authorize or block real actions.".into(),
                 };
                 set_pending_approval(active_run, run_id, Some(request.clone()));
                 let _ = app.emit("agent:approval_request", request);
@@ -1407,20 +1437,20 @@ where
                 };
                 if decision.allowed {
                     emit_chunk(
-                        "✓ Permission granted.\nExecuting requested actions...\n",
+                        "Simulated action allowed. Nothing was executed.\n",
                         false,
                     );
                     thread::sleep(std::time::Duration::from_millis(400));
                 } else {
                     emit_chunk(
-                        "✕ Permission declined by user.\nOperation aborted safely.",
+                        "Simulated action denied. Nothing was executed.",
                         false,
                     );
                     emit_plan(vec![
-                        ("study", "Study workspace", "done"),
-                        ("build", "Prepare action", "done"),
-                        ("check", "Await approval", "done"),
-                        ("ready", "Deliver result", "pending"),
+                        ("study", "Read prompt", "done"),
+                        ("build", "Classify simulated action", "done"),
+                        ("check", "Simulation approval", "done"),
+                        ("ready", "Finish simulation", "pending"),
                     ]);
                     return RunOutcome::Completed;
                 }
@@ -1433,27 +1463,22 @@ where
         return RunOutcome::Cancelled;
     }
     emit_plan(vec![
-        ("study", "Study workspace", "done"),
-        ("build", "Prepare action", "done"),
-        ("check", "Await approval", "done"),
-        ("ready", "Deliver result", "active"),
+        ("study", "Read prompt", "done"),
+        ("build", "Classify simulated action", "done"),
+        ("check", "Simulation approval", "done"),
+        ("ready", "Finish simulation", "active"),
     ]);
 
     emit_chunk(
-        "Here is the workspace status:\n\
-        • Files and project modules are scanned and active.\n\
-        • Integrated terminal (PTY) is available.\n\
-        • Git worktree manager is ready for isolated branch experiments.\n\
-        • Dev server supervisor can run and preview your app.\n\n\
-        Ready for your next command.",
+        "Simulation finished. No workspace changes were made.",
         true,
     );
 
     emit_plan(vec![
-        ("study", "Study workspace", "done"),
-        ("build", "Prepare action", "done"),
-        ("check", "Await approval", "done"),
-        ("ready", "Deliver result", "done"),
+        ("study", "Read prompt", "done"),
+        ("build", "Classify simulated action", "done"),
+        ("check", "Simulation approval", "done"),
+        ("ready", "Finish simulation", "done"),
     ]);
     RunOutcome::Completed
 }
@@ -1604,6 +1629,54 @@ impl Drop for ActiveRunGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_provider_is_not_dispatchable() {
+        assert_eq!(supported_provider("OpenAI Codex"), Err(CODEX_UNAVAILABLE));
+        assert!(supported_provider("unknown").is_err());
+        assert!(supported_provider("Claude Code").is_ok());
+        assert!(supported_provider("Rednow Assistant").is_ok());
+    }
+
+    #[test]
+    fn claude_result_does_not_repeat_assistant_output() {
+        let mut transcript = ClaudeTranscript::default();
+        let mut output = String::new();
+        transcript.accept(
+            &serde_json::json!({"type": "assistant", "message": {
+                "content": [{"type": "text", "text": "Hello"}]
+            }}),
+            |text| output.push_str(text),
+        );
+        assert_eq!(transcript.terminal, None, "assistant text is not a result");
+        transcript.accept(
+            &serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "Hello"}),
+            |text| output.push_str(text),
+        );
+        assert_eq!(transcript.terminal, Some(RunOutcome::Completed));
+        assert_eq!(output, "Hello");
+    }
+
+    #[test]
+    fn claude_result_requires_protocol_success_and_can_supply_missing_text() {
+        for bad in [
+            serde_json::json!({"type": "result"}),
+            serde_json::json!({"type": "result", "subtype": "success", "is_error": true, "result": "bad"}),
+            serde_json::json!({"type": "result", "subtype": "error_max_turns", "is_error": false}),
+        ] {
+            let mut transcript = ClaudeTranscript::default();
+            transcript.accept(&bad, |_| panic!("invalid result must not emit final text"));
+            assert_eq!(transcript.terminal, Some(RunOutcome::Failed));
+        }
+        let mut transcript = ClaudeTranscript::default();
+        let mut output = String::new();
+        transcript.accept(
+            &serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "Fallback"}),
+            |text| output.push_str(text),
+        );
+        assert_eq!(output, "Fallback");
+        assert_eq!(transcript.terminal, Some(RunOutcome::Completed));
+    }
 
     fn run_fixture() -> (DbState, AgentState) {
         let db = crate::db::test_database();

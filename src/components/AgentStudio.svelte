@@ -5,19 +5,18 @@
   // backend-owned; these maps only cover the brief invoke-before-accept window.
   const promptDrafts = new Map<string, string>();
   const unboundDrafts = new Map<string, string>();
-  const queuedReviewBriefs = new SvelteMap<string, string>();
-  const deliveredExternalPrompts = new Map<string, string>();
+  const queuedDrafts = new SvelteMap<string, string>();
   const startErrors = new Map<string, string>();
   const pendingSubmissions = new Set<string>();
   const submissionEvent = 'rednow:agent-submission-changed';
 
   export function hasPendingOrUnsentDrafts(): boolean {
-    return pendingSubmissions.size > 0 || queuedReviewBriefs.size > 0 ||
+    return pendingSubmissions.size > 0 || queuedDrafts.size > 0 ||
       [...promptDrafts.values(), ...unboundDrafts.values()].some((draft) => draft.trim().length > 0);
   }
-  export function queueReviewBrief(workspace: string, brief: string) {
-    const previous = queuedReviewBriefs.get(workspace);
-    queuedReviewBriefs.set(workspace, previous ? `${previous}\n\n${brief}` : brief);
+  export function queueAgentDraft(workspace: string, text: string) {
+    const previous = queuedDrafts.get(workspace);
+    queuedDrafts.set(workspace, previous ? `${previous}\n\n${text}` : text);
   }
 
   function notifySubmissionChange(conversationId: string) {
@@ -30,17 +29,11 @@
   import { api } from '../lib/api';
   import type { AgentMessage, AgentProviderInfo, AgentModelInfo, AgentRunSnapshot, AgentRuntimeSnapshot, DbConversation, DbMessage } from '../lib/types';
 
-  let {
-    workspacePath = '',
-    externalPrompt = '',
-  }: {
-    workspacePath: string;
-    externalPrompt?: string;
-  } = $props();
+  let { workspacePath = '' }: { workspacePath: string } = $props();
 
   type StudioMessage = AgentMessage & { runStatus?: string | null; runProvider?: string | null };
   let providers = $state<AgentProviderInfo[]>([
-    { name: 'Rednow Assistant', installed: true, path: 'builtin', version: '0.1.0' },
+    { name: 'Rednow Assistant', installed: true, path: 'builtin', version: null, unavailable_reason: null },
   ]);
   let selectedProvider = $state('Rednow Assistant');
   let providersReady = $state(false);
@@ -111,7 +104,7 @@
     return {
       id: 'welcome',
       sender: 'system',
-      content: 'Rednow Agent Studio initialized. You can bring your own agent CLI (Claude Code, OpenAI Codex) or use the local assistant.',
+      content: 'Choose Claude Code for live turns or Rednow Assistant for simulated turns.',
       timestamp: new Date(),
     };
   }
@@ -316,8 +309,6 @@
     void api.detectProviders().then((detected) => {
       if (disposed) return;
       providers = [providers[0], ...detected];
-      const installed = providers.find((p) => p.installed && p.name !== 'Rednow Assistant');
-      if (installed) selectedProvider = installed.name;
     }).catch(() => {}).finally(() => { if (!disposed) providersReady = true; });
     void (async () => {
       try {
@@ -347,28 +338,14 @@
   });
 
   $effect(() => {
-    const prompt = externalPrompt;
     const workspace = workspacePath;
-    if (!prompt) {
-      deliveredExternalPrompts.clear();
-    } else if (workspace && deliveredExternalPrompts.get(workspace) !== prompt) {
-      deliveredExternalPrompts.set(workspace, prompt);
-      untrack(() => {
-        setDraft(prompt);
-        scrollToBottom();
-      });
-    }
-  });
-
-  $effect(() => {
-    const workspace = workspacePath;
-    const brief = queuedReviewBriefs.get(workspace);
+    const queued = queuedDrafts.get(workspace);
     // Wait for a workspace-bound conversation and for any rejected submission
     // to restore its draft before appending. No agent run starts here.
-    if (!brief || !activeConversationId || conversationWorkspace !== workspace || isSubmitting) return;
+    if (!queued || !activeConversationId || conversationWorkspace !== workspace || isSubmitting) return;
     untrack(() => {
-      setDraft(inputPrompt.trim() ? `${inputPrompt}\n\n${brief}` : brief);
-      queuedReviewBriefs.delete(workspace);
+      setDraft(inputPrompt.trim() ? `${inputPrompt}\n\n${queued}` : queued);
+      queuedDrafts.delete(workspace);
     });
   });
 
@@ -476,8 +453,8 @@
 
       <select class="provider-select" bind:value={selectedProvider} disabled={isRunning}>
         {#each providers as p}
-          <option value={p.name} disabled={!p.installed}>
-            {p.name} {p.installed ? (p.version ? `(${p.version})` : '✓') : '(not installed)'}
+          <option value={p.name} disabled={!p.installed || !!p.unavailable_reason}>
+            {p.name}{p.unavailable_reason ? ' (unsupported)' : !p.installed ? ' (not installed)' : p.version ? ` (${p.version})` : ' (simulation)'}
           </option>
         {/each}
       </select>
@@ -496,6 +473,11 @@
         </select>
       {/if}
     </div>
+    <div class="provider-note">
+      {selectedProvider === 'Claude Code'
+        ? 'Claude Code manages its own permissions. Rednow approvals do not apply.'
+        : 'Simulation only. No commands run or files change.'}
+    </div>
   </div>
 
   <!-- Messages Scroll Area -->
@@ -503,8 +485,8 @@
     {#if conversationNotice || syncNotice || runNotice}
       <div class="approval-notice" role="alert">{conversationNotice || syncNotice || runNotice}</div>
     {/if}
-    {#if queuedReviewBriefs.has(workspacePath)}
-      <div class="run-elsewhere" role="status">Review brief queued for this workspace.</div>
+    {#if queuedDrafts.has(workspacePath)}
+      <div class="run-elsewhere" role="status">Draft text queued for this workspace.</div>
     {/if}
     {#if hasUnsavedOutput}
       <div class="approval-notice" role="alert">
@@ -577,7 +559,7 @@
       <div class="approval-card">
         <div class="approval-header">
           <span class="shield-icon">🛡️</span>
-          <span class="approval-title">Approval Required: {pendingApproval.tool_name}</span>
+          <span class="approval-title">Simulated Approval: {pendingApproval.tool_name}</span>
           <span class="kind-badge">{pendingApproval.kind}</span>
         </div>
         <div class="approval-desc">{pendingApproval.description}</div>
@@ -591,7 +573,7 @@
             ✓ Allow Once
           </button>
           <button class="btn-always" onclick={() => respondToApproval(true, true)}>
-            ✓✓ Always ({pendingApproval.kind})
+            Remember for simulation
           </button>
         </div>
       </div>
@@ -599,7 +581,7 @@
   </div>
 
   <!-- Quick Prompts -->
-  {#if messages.length <= 2 && !isRunning && !inputPrompt.trim()}
+  {#if selectedProvider === 'Claude Code' && messages.length <= 2 && !isRunning && !inputPrompt.trim()}
     <div class="quick-prompts">
       <button onclick={() => { setDraft('Analyze codebase architecture and describe modules.'); submitPrompt(); }}>
         🔍 Analyze codebase
@@ -616,7 +598,7 @@
   <!-- Prompt Input Footer -->
   <div class="input-bar">
     <textarea
-      placeholder="Ask {selectedProvider} to inspect code, run tasks or edit files..."
+      placeholder={selectedProvider === 'Claude Code' ? 'Ask Claude Code...' : 'Enter a prompt to simulate...'}
       value={inputPrompt}
       oninput={(event) => setDraft(event.currentTarget.value)}
       onkeydown={handleKeyDown}
@@ -687,6 +669,12 @@
   .header-selectors {
     display: flex;
     gap: 6px;
+  }
+
+  .provider-note {
+    color: var(--text-secondary);
+    font-size: 11px;
+    margin-top: 4px;
   }
 
   .thread-select, .provider-select {

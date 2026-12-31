@@ -149,6 +149,7 @@ export interface AgentProviderInfo {
   installed: boolean;
   path: string | null;
   version: string | null;
+  unavailable_reason: string | null;
 }
 
 export interface AgentModelInfo {
