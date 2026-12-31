@@ -31,12 +31,13 @@
   let activeGeneration: number | null = null;
   let lastSequence = 0;
   let queuedOutput: PtyOutputEvent[] = [];
+  const firstLiveSequence = new Map<number, number>();
   let queuedExit: PtyExitEvent[] = [];
   let pendingOutput = new Map<number, PtyOutputEvent>();
   let queueOverflow = false;
   let gapTimer: ReturnType<typeof setTimeout> | null = null;
   let exitTimer: ReturnType<typeof setTimeout> | null = null;
-  let waitingExit: ExitEvent | null = null;
+  let waitingExit: PtyExitEvent | null = null;
   let connectAttempt = 0;
   let resyncing = false;
   let listenersReady = false;
@@ -85,6 +86,9 @@
     if (disposed || event.id !== mountedId) return;
     if (activeGeneration === null) {
       queuedOutput.push(event);
+      // Keep the live boundary even if the bounded event queue drops its chunk.
+      const first = firstLiveSequence.get(event.generation) ?? event.sequence;
+      firstLiveSequence.set(event.generation, Math.min(first, event.sequence));
       if (queuedOutput.length > 256) {
         queuedOutput.shift();
         queueOverflow = true;
@@ -118,11 +122,12 @@
   async function resyncOutput() {
     const generation = activeGeneration;
     const attempt = connectAttempt;
-    if (disposed || generation === null || resyncing || lifecycle === 'exited') return;
+    const isCurrent = () => !disposed && attempt === connectAttempt && lifecycle !== 'exited';
+    if (generation === null || resyncing || !isCurrent()) return;
     resyncing = true;
     try {
       const snapshot = await api.getPtySnapshot(mountedId, lastSequence);
-      if (disposed || attempt !== connectAttempt || lifecycle === 'exited') return;
+      if (!isCurrent()) return;
       if (!snapshot) {
         if (!waitingExit) showExit(null);
         return;
@@ -137,7 +142,7 @@
       if (snapshot.first_sequence > lastSequence + 1) {
         term?.write('', () => term?.reset());
       }
-      term?.write(snapshot.output);
+      term?.write(snapshot.output_chunks.join(''));
       lastSequence = snapshot.sequence;
       for (const sequence of pendingOutput.keys()) {
         if (sequence <= lastSequence) pendingOutput.delete(sequence);
@@ -147,7 +152,7 @@
     } finally {
       if (attempt === connectAttempt) {
         resyncing = false;
-        if (!disposed && lifecycle !== 'exited' && lifecycle !== 'error') drainOutput();
+        if (isCurrent() && lifecycle !== 'error') drainOutput();
       }
     }
   }
@@ -161,6 +166,7 @@
     lastSequence = 0;
     pendingOutput.clear();
     queuedOutput = [];
+    firstLiveSequence.clear();
     queuedExit = [];
     queueOverflow = false;
     waitingExit = null;
@@ -208,14 +214,19 @@
       lastSequence = snapshot.sequence;
       sessionCwd = snapshot.cwd ?? '';
       lifecycle = 'running';
-      // The shell we just started may already be waiting for a reply.
-      if (snapshot.generation === spawnedGeneration) {
-        term.write(snapshot.output);
-      } else {
-        replayTerminalSnapshot(term, snapshot.output);
+      // A freshly spawned shell is all live. On reattachment, only mute the
+      // prefix before the first live event seen while the snapshot was pending.
+      const liveStart = firstLiveSequence.get(snapshot.generation) ?? snapshot.sequence + 1;
+      const historyLength = snapshot.generation === spawnedGeneration
+        ? 0
+        : Math.max(0, liveStart - snapshot.first_sequence);
+      if (historyLength > 0) {
+        replayTerminalSnapshot(term, snapshot.output_chunks.slice(0, historyLength).join(''));
       }
+      term.write(snapshot.output_chunks.slice(historyLength).join(''));
       for (const event of queuedOutput) receiveOutput(event);
       queuedOutput = [];
+      firstLiveSequence.clear();
       const exit = queuedExit.find((event) => event.generation === activeGeneration);
       queuedExit = [];
       if (exit) receiveExit(exit);

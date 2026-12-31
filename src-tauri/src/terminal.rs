@@ -147,7 +147,7 @@ pub struct TerminalSnapshot {
     pub generation: u64,
     pub first_sequence: u64,
     pub sequence: u64,
-    pub output: String,
+    pub output_chunks: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -614,9 +614,11 @@ impl TerminalState {
                 generation: session.generation,
                 first_sequence,
                 sequence: session.sequence,
-                output: session.output.iter()
+                output_chunks: session
+                    .output
+                    .iter()
                     .skip((first_sequence - start) as usize)
-                    .map(String::as_str)
+                    .cloned()
                     .collect(),
             }
         })
@@ -895,21 +897,36 @@ mod tests {
         wait_until(|| {
             state
                 .snapshot("test")
-                .is_some_and(|snapshot| snapshot.output.contains("hello-pty"))
+                .is_some_and(|snapshot| snapshot.output_chunks.concat().contains("hello-pty"))
         });
         let snapshot = state.snapshot("test").unwrap();
         assert!(snapshot.sequence >= snapshot.first_sequence);
-        assert!(snapshot.output.contains("hello-pty"));
-        state.write("test", snapshot.generation, "\n".into()).unwrap();
+        assert!(snapshot.output_chunks.concat().contains("hello-pty"));
+        state
+            .write("test", snapshot.generation, "\n".into())
+            .unwrap();
         wait_until(|| {
-            state.output_since("test", snapshot.sequence)
-                .is_some_and(|suffix| suffix.output.contains("new-pty"))
+            state
+                .output_since("test", snapshot.sequence)
+                .is_some_and(|suffix| suffix.output_chunks.concat().contains("new-pty"))
         });
         let suffix = state.output_since("test", snapshot.sequence).unwrap();
         assert_eq!(suffix.generation, snapshot.generation);
         assert_eq!(suffix.first_sequence, snapshot.sequence + 1);
-        assert!(!suffix.output.contains("hello-pty"));
-        state.write("test", snapshot.generation, "\n".into()).unwrap();
+        assert!(!suffix.output_chunks.concat().contains("hello-pty"));
+        assert_eq!(
+            suffix.output_chunks,
+            output
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| (suffix.first_sequence..=suffix.sequence).contains(&event.sequence))
+                .map(|event| event.data.clone())
+                .collect::<Vec<_>>()
+        );
+        state
+            .write("test", snapshot.generation, "\n".into())
+            .unwrap();
         wait_until(|| !exits.lock().unwrap().is_empty());
         assert!(state.snapshot("test").is_none());
         let exit = exits.lock().unwrap()[0].clone();
@@ -1012,7 +1029,7 @@ mod tests {
         wait_until(|| {
             state
                 .snapshot("test")
-                .is_some_and(|snapshot| snapshot.output.contains("ready"))
+                .is_some_and(|snapshot| snapshot.output_chunks.concat().contains("ready"))
         });
         let generation = state.snapshot("test").unwrap().generation;
         let chunk = "x".repeat(INPUT_CHUNK_CAP);

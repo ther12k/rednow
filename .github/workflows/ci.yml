@@ -26,6 +26,7 @@ jobs:
       - run: npm ci
       - run: node --test tests/*.test.mjs
       - run: npx --no-install tsc --noEmit
+      - run: npx --no-install svelte-check --tsconfig ./tsconfig.json
       - run: npm run build
 
   rust:

@@ -92,8 +92,8 @@ function mountPanel(t, component, props, commands) {
 const cwd = '/workspace';
 const id = `pty:${JSON.stringify([cwd, 'term-1'])}`;
 const generation = 42;
-const snapshot = (sequence, output, first_sequence = 1) =>
-  ({ id, cwd, generation, first_sequence, sequence, output });
+const snapshot = (sequence, output_chunks, first_sequence = 1) =>
+  ({ id, cwd, generation, first_sequence, sequence, output_chunks });
 const emitOutput = (sequence, data) => emit('pty:output', { id, generation, sequence, data });
 
 function mountTerminal(t, getSnapshot) {
@@ -118,11 +118,52 @@ function mountTerminal(t, getSnapshot) {
 }
 
 test('Terminal reattaches to history without sending historical replies', async (t) => {
-  const terminal = mountTerminal(t, () => snapshot(1, 'history\x1b[6n'));
+  const terminal = mountTerminal(t, () => snapshot(1, ['history\x1b[6n']));
   await terminal.ready;
   await terminal.flush();
   assert.deepEqual(terminal.sent, []);
   assert.equal(terminal.line(), 'history');
+});
+
+test('Terminal answers a live query overlapping a reattachment snapshot exactly once', async (t) => {
+  const requested = deferred();
+  const initial = deferred();
+  const terminal = mountTerminal(t, () => {
+    requested.resolve();
+    return initial.promise;
+  });
+  await requested.promise;
+  await emitOutput(2, '!\x1b[6n');
+  initial.resolve(snapshot(2, ['history\x1b[5n', '!\x1b[6n']));
+  await terminal.ready;
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;9R', generation]]);
+  assert.equal(terminal.line(), 'history!');
+
+  await emitOutput(2, '!\x1b[6n');
+  await emitOutput(3, '\x1b[5n');
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [
+    [id, '\x1b[1;9R', generation],
+    [id, '\x1b[0n', generation],
+  ]);
+});
+
+test('Terminal preserves the live boundary with reordered events and a snapshot gap', async (t) => {
+  const requested = deferred();
+  const initial = deferred();
+  const terminal = mountTerminal(t, () => {
+    requested.resolve();
+    return initial.promise;
+  });
+  await requested.promise;
+  await emitOutput(13, '?');
+  await emitOutput(11, '!\x1b[');
+  initial.resolve(snapshot(13, ['history\x1b[5n', '!\x1b[', '6n', '?'], 10));
+  await terminal.ready;
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;9R', generation]]);
+  assert.equal(terminal.line(), 'history!?');
 });
 
 test('Terminal answers a fresh shell query captured before its initial snapshot', async (t) => {
@@ -136,7 +177,7 @@ test('Terminal answers a fresh shell query captured before its initial snapshot'
   });
   await requested.promise;
   await emitOutput(1, 'boot\x1b[6n');
-  initial.resolve(snapshot(1, 'boot\x1b[6n'));
+  initial.resolve(snapshot(1, ['boot\x1b[6n']));
   await terminal.ready;
   await terminal.flush();
   assert.deepEqual(terminal.sent, [[id, '\x1b[1;5R', generation]]);
@@ -145,7 +186,7 @@ test('Terminal answers a fresh shell query captured before its initial snapshot'
 
 test('Terminal answers a fresh shell query delivered after its initial snapshot', async (t) => {
   let count = 0;
-  const terminal = mountTerminal(t, () => count++ === 0 ? null : snapshot(0, ''));
+  const terminal = mountTerminal(t, () => count++ === 0 ? null : snapshot(0, []));
   await terminal.ready;
   await emitOutput(1, '\x1b[5n');
   await terminal.flush();
@@ -156,7 +197,7 @@ test('Terminal answers a live query spanning a recovered gap exactly once', asyn
   const requested = deferred();
   const recovered = deferred();
   const terminal = mountTerminal(t, ({ afterSequence }) => {
-    if (afterSequence === undefined) return snapshot(0, '');
+    if (afterSequence === undefined) return snapshot(0, []);
     requested.resolve(afterSequence);
     return recovered.promise;
   });
@@ -166,7 +207,7 @@ test('Terminal answers a live query spanning a recovered gap exactly once', asyn
   await emitOutput(4, '!');
   assert.equal(await requested.promise, 2);
   await emitOutput(5, '\x1b[5n');
-  recovered.resolve(snapshot(4, '6n!', 3));
+  recovered.resolve(snapshot(4, ['6n', '!'], 3));
   await waitFor(() => terminal.sent.length >= 3);
   await emitOutput(3, '6n');
   await terminal.flush();

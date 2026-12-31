@@ -121,9 +121,10 @@ export interface PtySnapshot {
   id: string;
   cwd: string | null;
   generation: number;
-    first_sequence: number;
+  first_sequence: number;
   sequence: number;
-  output: string;
+  // Chunk i has sequence first_sequence + i.
+  output_chunks: string[];
 }
 
 export interface PtyOutputEvent {
