@@ -6,6 +6,20 @@ export interface FileEntry {
   children?: FileEntry[];
 }
 
+export interface WorkspaceListing {
+  path: string;
+  files: FileEntry[];
+}
+
+export interface WorkspaceFile {
+  content: string;
+  resolved_path: string;
+}
+
+export type FileSaveResult =
+  | { status: 'saved' }
+  | { status: 'conflict'; current_content: string };
+
 export interface GitFileChange {
   path: string;
   status: string;

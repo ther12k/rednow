@@ -5,7 +5,6 @@
   import type { FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
-  import Editor from './components/Editor.svelte';
   import Terminal from './components/Terminal.svelte';
   import AgentStudio from './components/AgentStudio.svelte';
   import GitStatusPanel from './components/GitStatusPanel.svelte';
@@ -20,6 +19,9 @@
   // Must not default to a machine-specific path: the remembered workspace or
   // the user's Open/Clone action supplies it. Empty skips the startup load.
   let workspacePath = $state('');
+  let workspaceInput = $state('');
+  let workspaceRequest = 0;
+  let workspaceVersion = 0;
   let fileTree = $state<FileEntry[]>([]);
   let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory'>('files');
   let agentPrompt = $state('');
@@ -29,10 +31,25 @@
     path: string;
     name: string;
     content: string;
+    savedContent: string;
+    resolvedPath: string;
     isDirty: boolean;
+    isSaving: boolean;
   }
   let openTabs = $state<OpenTab[]>([]);
   let activeFilePath = $state<string | null>(null);
+  let EditorComponent = $state<typeof import('./components/Editor.svelte').default | null>(null);
+  let editorImport: Promise<typeof import('./components/Editor.svelte')> | null = null;
+
+  function loadEditor() {
+    if (!editorImport) {
+      editorImport = import('./components/Editor.svelte').catch((error) => {
+        editorImport = null;
+        throw error;
+      });
+    }
+    return editorImport;
+  }
 
   // Panel Visibility
   let showSidebar = $state(true);
@@ -53,62 +70,103 @@
 
   // Toast feedback
   let toastMessage = $state<string | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
   function showToast(msg: string) {
     toastMessage = msg;
-    setTimeout(() => {
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
       toastMessage = null;
-    }, 2500);
+    }, 4000);
   }
 
-  async function loadWorkspace(path: string) {
-    if (!path.trim()) return;
+  async function loadWorkspace(path: string): Promise<boolean> {
+    const requestedPath = path.trim();
+    if (!requestedPath) return false;
+    const request = ++workspaceRequest;
     try {
-      workspacePath = path;
-      fileTree = await api.listFiles(path, 4);
-      await api.recordWorkspace(path);
-      showToast(`Loaded workspace: ${path.split('/').pop()}`);
+      const next = await api.openWorkspace(requestedPath, 4);
+      if (request !== workspaceRequest) return false;
+      const switching = next.path !== workspacePath;
+      const previousWorkspace = workspacePath;
+      if (switching && openTabs.some((tab) => tab.isSaving)) {
+        showToast('Wait for the current save to finish before switching workspaces.');
+        return false;
+      }
+      if (switching) {
+        const dirty = openTabs.filter((tab) => tab.isDirty);
+        if (dirty.length && !confirm(`Discard unsaved changes in ${dirty.length} file(s) and switch workspaces?`)) {
+          return false;
+        }
+        workspaceVersion++;
+        openTabs = [];
+        activeFilePath = null;
+        showNewEntryInput = null;
+        newEntryName = '';
+        previewUrl = '';
+        showPreview = false;
+        agentPrompt = '';
+      }
+      workspacePath = next.path;
+      workspaceInput = next.path;
+      fileTree = next.files;
+      const name = next.path.split(/[\\/]/).filter(Boolean).pop() || next.path;
+      showToast(switching && previousWorkspace
+        ? `Loaded ${name}. Previous workspace sessions continue in the background.`
+        : `Loaded workspace: ${name}`);
+      void api.recordWorkspace(next.path).catch((error) => console.error('Failed to record workspace:', error));
+      return true;
     } catch (e) {
-      console.error('Failed to load workspace:', e);
-      showToast(`Error: ${e}`);
+      if (request === workspaceRequest) {
+        console.error('Failed to load workspace:', e);
+        showToast(`Error: ${e}`);
+      }
+      return false;
     }
   }
 
-  onMount(async () => {
+  onMount(() => {
+    let disposed = false;
+
     // Capture completion is app-scoped: closing the Preview pane mid-capture
     // must not lose the result.
     startCaptureTracking((handler) => api.onPreviewCapture(handler));
 
-    // Check if there is a remembered workspace in db
-    try {
-      const recents = await api.getRecentWorkspaces();
-      if (recents.length > 0) {
-        workspacePath = recents[0];
+    void api.getRecentWorkspaces().then((recents) => {
+      if (!disposed && workspaceRequest === 0 && !workspaceInput && recents.length) {
+        void loadWorkspace(recents[0]);
       }
-    } catch (e) {}
+    }).catch((error) => console.error('Failed to load recent workspaces:', error));
 
-    loadWorkspace(workspacePath);
+    return () => {
+      disposed = true;
+    };
   });
 
   async function openFile(path: string) {
+    if (!workspacePath) return;
     const existing = openTabs.find((t) => t.path === path);
     if (existing) {
       activeFilePath = path;
       return;
     }
 
+    const workspace = workspacePath;
+    const version = workspaceVersion;
     try {
-      const content = await api.readFile(path);
-      const name = path.split('/').pop() || path;
-      openTabs.push({
-        path,
-        name,
-        content,
-        isDirty: false,
-      });
+      const [file, editor] = await Promise.all([
+        api.readWorkspaceFile(workspace, path),
+        loadEditor(),
+      ]);
+      if (version !== workspaceVersion) return;
+      EditorComponent = editor.default;
+      if (!openTabs.some((tab) => tab.path === path)) {
+        const name = path.split(/[\\/]/).pop() || path;
+        openTabs.push({ path, name, content: file.content, savedContent: file.content, resolvedPath: file.resolved_path, isDirty: false, isSaving: false });
+      }
       activeFilePath = path;
     } catch (e) {
-      showToast(`Cannot read file: ${e}`);
+      if (version === workspaceVersion) showToast(`Cannot read file: ${e}`);
     }
   }
 
@@ -116,6 +174,12 @@
     if (e) e.stopPropagation();
     const idx = openTabs.findIndex((t) => t.path === path);
     if (idx === -1) return;
+    const tab = openTabs[idx];
+    if (tab.isSaving) {
+      showToast('Wait for the save to finish before closing this file.');
+      return;
+    }
+    if (tab.isDirty && !confirm(`Discard unsaved changes in ${tab.name}?`)) return;
 
     openTabs.splice(idx, 1);
     if (activeFilePath === path) {
@@ -126,14 +190,31 @@
   async function saveActiveFile() {
     if (!activeFilePath) return;
     const tab = openTabs.find((t) => t.path === activeFilePath);
-    if (!tab) return;
+    if (!tab || !tab.isDirty || tab.isSaving) return;
 
+    const content = tab.content;
+    const expected = tab.savedContent;
+    tab.isSaving = true;
     try {
-      await api.writeFile(tab.path, tab.content);
-      tab.isDirty = false;
-      showToast(`Saved ${tab.name}`);
+      let result = await api.writeFile(workspacePath, tab.path, content, expected, tab.resolvedPath);
+      if (result.status === 'conflict') {
+        if (!confirm(`${tab.name} changed on disk since it was opened or last saved. Overwrite those changes with your editor version?`)) {
+          showToast('Save cancelled. Your editor changes are still open.');
+          return;
+        }
+        result = await api.writeFile(workspacePath, tab.path, content, result.current_content, tab.resolvedPath);
+        if (result.status === 'conflict') {
+          showToast('The file changed again. Review it and save again.');
+          return;
+        }
+      }
+      tab.savedContent = content;
+      tab.isDirty = tab.content !== content;
+      showToast(tab.isDirty ? `Saved ${tab.name}; newer edits remain unsaved.` : `Saved ${tab.name}`);
     } catch (e) {
       showToast(`Save failed: ${e}`);
+    } finally {
+      tab.isSaving = false;
     }
   }
 
@@ -142,21 +223,25 @@
     const tab = openTabs.find((t) => t.path === activeFilePath);
     if (tab && tab.content !== newContent) {
       tab.content = newContent;
-      tab.isDirty = true;
+      tab.isDirty = newContent !== tab.savedContent;
     }
   }
 
-  async function createNewEntry() {    if (!newEntryName.trim() || !showNewEntryInput) return;
-    const fullPath = workspacePath + '/' + newEntryName.trim();
+  async function createNewEntry() {
+    if (!workspacePath || !newEntryName.trim() || !showNewEntryInput) return;
+    const workspace = workspacePath;
+    const version = workspaceVersion;
+    const name = newEntryName.trim();
     const isDir = showNewEntryInput === 'dir';
 
     try {
-      await api.createEntry(fullPath, isDir);
+      const fullPath = await api.createEntry(workspace, name, isDir);
+      if (version !== workspaceVersion) return;
       newEntryName = '';
       showNewEntryInput = null;
-      await loadWorkspace(workspacePath);
-      if (!isDir) {
-        openFile(fullPath);
+      const refreshed = await loadWorkspace(workspace);
+      if (refreshed && version === workspaceVersion && !isDir) {
+        void openFile(fullPath);
       }
     } catch (e) {
       showToast(`Creation failed: ${e}`);
@@ -169,8 +254,12 @@
     showClone = !showClone;
     cloneError = null;
     // Default destination: sibling of the current workspace's folder
-    const ws = workspacePath.replace(/\/$/, '');
-    cloneParent = ws.split('/').slice(0, -1).join('/') || ws;
+    const ws = workspacePath.replace(/[\\/]+$/, '') || workspacePath;
+    const separator = Math.max(ws.lastIndexOf('/'), ws.lastIndexOf('\\'));
+    cloneParent = /^[a-z]:[\\/]+$/i.test(workspacePath) ? workspacePath
+      : separator === 0 || (separator === 2 && /^[a-z]:/i.test(ws))
+        ? ws.slice(0, separator + 1)
+        : separator > 0 ? ws.slice(0, separator) : ws;
   }
 
   async function runClone() {
@@ -183,7 +272,9 @@
       const target = await api.cloneRepository(repositoryUrl, parentDirectory);
       showClone = false;
       cloneUrl = '';
-      await loadWorkspace(target);
+      if (!(await loadWorkspace(target))) {
+        showToast(`Cloned to ${target}; the current workspace was not changed.`);
+      }
     } catch (e) {
       cloneError = String(e);
     } finally {
@@ -239,14 +330,15 @@
 
     <!-- Workspace Directory Input -->
     <div class="workspace-bar">
-      <span class="folder-icon">📂</span>
+      <span class="folder-icon" title={workspacePath ? `Active workspace: ${workspacePath}` : 'No workspace open'}>📂</span>
       <input
         type="text"
-        bind:value={workspacePath}
-        onkeydown={(e) => e.key === 'Enter' && loadWorkspace(workspacePath)}
+        bind:value={workspaceInput}
+        onkeydown={(e) => e.key === 'Enter' && loadWorkspace(workspaceInput)}
         placeholder="Workspace path..."
+        aria-label="Workspace path to open"
       />
-      <button class="btn-load" onclick={() => loadWorkspace(workspacePath)} disabled={cloneBusy}>Open</button>
+      <button class="btn-load" onclick={() => loadWorkspace(workspaceInput)} disabled={cloneBusy}>Open</button>
       <button
         class="btn-load"
         onclick={openCloneCard}
@@ -493,9 +585,9 @@
       <!-- Editor Canvas Area + Preview split -->
       <div class="editor-area">
         <div class="editor-pane">
-          {#if currentTab}
+          {#if currentTab && EditorComponent}
             {#key currentTab.path}
-              <Editor
+              <EditorComponent
                 content={currentTab.content}
                 filePath={currentTab.path}
                 onSave={saveActiveFile}
@@ -991,6 +1083,7 @@
     border-radius: 6px;
     font-size: 12px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    pointer-events: none;
     z-index: 999;
   }
 </style>

@@ -2,6 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   FileEntry,
+  WorkspaceListing,
+  WorkspaceFile,
+  FileSaveResult,
   GitStatus,
   GitBranch,
   GitCommit,
@@ -28,17 +31,23 @@ import type {
 
 export const api = {
   // Workspace
+  openWorkspace: (root: string, maxDepth?: number): Promise<WorkspaceListing> =>
+    invoke('open_workspace', { root, maxDepth }),
+
   listFiles: (root: string, maxDepth?: number): Promise<FileEntry[]> =>
     invoke('list_files', { root, maxDepth }),
 
   readFile: (path: string): Promise<string> =>
     invoke('read_file_content', { path }),
 
-  writeFile: (path: string, content: string): Promise<void> =>
-    invoke('write_file_content', { path, content }),
+  readWorkspaceFile: (workspace: string, path: string): Promise<WorkspaceFile> =>
+    invoke('read_workspace_file', { workspace, path }),
 
-  createEntry: (path: string, isDir: boolean): Promise<void> =>
-    invoke('create_file_or_dir', { path, isDir }),
+  writeFile: (workspace: string, path: string, content: string, expectedContent: string, expectedResolvedPath: string): Promise<FileSaveResult> =>
+    invoke('write_file_content', { workspace, path, content, expectedContent, expectedResolvedPath }),
+
+  createEntry: (workspace: string, path: string, isDir: boolean): Promise<string> =>
+    invoke('create_file_or_dir', { workspace, path, isDir }),
 
   cloneRepository: (url: string, parentDir: string): Promise<string> =>
     invoke('clone_repository', { url, parentDir }),

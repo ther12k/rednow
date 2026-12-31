@@ -38,8 +38,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             // Workspace commands
+            workspace::open_workspace,
             workspace::list_files,
             workspace::read_file_content,
+            workspace::read_workspace_file,
             workspace::write_file_content,
             workspace::create_file_or_dir,
             workspace::delete_entry,
