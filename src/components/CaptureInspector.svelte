@@ -446,7 +446,7 @@
               style:padding-left={`${8 + Math.min(6, Math.max(0, o.depth)) * 8}px`}
               aria-pressed={anchorIndex === index}
               aria-label={`Comment on ${o.tag}${o.text ? `: ${o.text}` : ''} (outline index ${index})`}
-              disabled={saving}
+              disabled={!!pendingReview}
               onclick={() => selectAnchor(index)}
             >
               <span class="block-tag">{o.tag}</span>
