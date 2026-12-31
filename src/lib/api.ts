@@ -20,6 +20,7 @@ import type {
   DevServerLogEvent,
   DevServerStatusEvent,
   DevServerSnapshot,
+  PtyOutputCursor,
   PtySnapshot,
   PtyOutputEvent,
   PtyExitEvent,
@@ -193,6 +194,9 @@ export const api = {
 
   listPtySessions: (): Promise<string[]> =>
     invoke('list_pty_sessions'),
+
+  getPtyOutputCursor: (id: string): Promise<PtyOutputCursor> =>
+    invoke('get_pty_output_cursor', { id }),
 
   getPtySnapshot: (id: string, afterSequence?: number): Promise<PtySnapshot | null> =>
     invoke('get_pty_snapshot', { id, afterSequence }),

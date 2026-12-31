@@ -4,7 +4,7 @@
   import { FitAddon } from '@xterm/addon-fit';
   import { api } from '../lib/api';
   import { replayTerminalSnapshot } from '../lib/terminalReplay';
-  import type { PtyExitEvent, PtyOutputEvent } from '../lib/types';
+  import type { PtyExitEvent, PtyOutputCursor, PtyOutputEvent, PtySnapshot } from '../lib/types';
 
   let {
     sessionId = 'term-1',
@@ -30,10 +30,10 @@
   let mountedCwd = '';
   let activeGeneration: number | null = null;
   let lastSequence = 0;
-  let queuedOutput: PtyOutputEvent[] = [];
-  const firstLiveSequence = new Map<number, number>();
+  const queuedOutput = new Map<string, PtyOutputEvent>();
   let queuedExit: PtyExitEvent[] = [];
-  let pendingOutput = new Map<number, PtyOutputEvent>();
+  const pendingOutput = new Map<number, PtyOutputEvent>();
+  let outputCursor: PtyOutputCursor | null = null;
   let queueOverflow = false;
   let gapTimer: ReturnType<typeof setTimeout> | null = null;
   let exitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -41,7 +41,6 @@
   let connectAttempt = 0;
   let resyncing = false;
   let listenersReady = false;
-  let subscribing = false;
 
   function showError(message: string) {
     term?.writeln(`\r\n\x1b[31m[Rednow PTY: ${message}]\x1b[0m\r\n`);
@@ -59,6 +58,7 @@
   }
 
   function drainOutput() {
+    if (lifecycle === 'exited') return;
     while (pendingOutput.has(lastSequence + 1)) {
       const event = pendingOutput.get(lastSequence + 1)!;
       pendingOutput.delete(event.sequence);
@@ -85,12 +85,11 @@
   function receiveOutput(event: PtyOutputEvent) {
     if (disposed || event.id !== mountedId) return;
     if (activeGeneration === null) {
-      queuedOutput.push(event);
-      // Keep the live boundary even if the bounded event queue drops its chunk.
-      const first = firstLiveSequence.get(event.generation) ?? event.sequence;
-      firstLiveSequence.set(event.generation, Math.min(first, event.sequence));
-      if (queuedOutput.length > 256) {
-        queuedOutput.shift();
+      if (outputCursor && (event.generation < outputCursor.generation ||
+          (event.generation === outputCursor.generation && event.sequence <= outputCursor.sequence))) return;
+      queuedOutput.set(`${event.generation}:${event.sequence}`, event);
+      if (queuedOutput.size > 256) {
+        queuedOutput.delete(queuedOutput.keys().next().value!);
         queueOverflow = true;
       }
       return;
@@ -104,11 +103,12 @@
   function receiveExit(event: PtyExitEvent) {
     if (disposed || event.id !== mountedId) return;
     if (activeGeneration === null) {
+      if (outputCursor && event.generation < outputCursor.generation) return;
       queuedExit.push(event);
       if (queuedExit.length > 16) queuedExit.shift();
       return;
     }
-    if (event.generation !== activeGeneration) return;
+    if (event.generation !== activeGeneration || lifecycle === 'exited') return;
     if (event.sequence <= lastSequence) {
       showExit(event.exit_code);
     } else {
@@ -116,6 +116,36 @@
       waitingExit = event;
       if (exitTimer) clearTimeout(exitTimer);
       exitTimer = setTimeout(() => showExit(event.exit_code), 500);
+    }
+  }
+
+  function appendLive(first: number, last: number, data: string) {
+    // CAN cancels a partial escape sequence across lost bytes without erasing
+    // visible output or re-parsing bytes that have already generated replies.
+    if (first > lastSequence + 1) term?.write('\x18');
+    term?.write(data);
+    lastSequence = last;
+  }
+
+  function applySnapshot(snapshot: PtySnapshot, historyThrough = 0) {
+    // The snapshot may have truncated bytes still held by the listener.
+    for (const sequence of [...pendingOutput.keys()].sort((a, b) => a - b)) {
+      if (sequence >= snapshot.first_sequence) break;
+      const { data } = pendingOutput.get(sequence)!;
+      appendLive(sequence, sequence, data);
+    }
+    const historyLength = Math.min(snapshot.output_chunks.length,
+      Math.max(0, historyThrough - snapshot.first_sequence + 1));
+    if (historyLength > 0 && term) {
+      replayTerminalSnapshot(term, snapshot.output_chunks.slice(0, historyLength).join(''));
+      lastSequence = snapshot.first_sequence + historyLength - 1;
+    }
+    if (snapshot.sequence > lastSequence) {
+      appendLive(snapshot.first_sequence + historyLength, snapshot.sequence,
+        snapshot.output_chunks.slice(historyLength).join(''));
+    }
+    for (const sequence of pendingOutput.keys()) {
+      if (sequence <= lastSequence) pendingOutput.delete(sequence);
     }
   }
 
@@ -137,16 +167,7 @@
         showError('This terminal session was replaced. Select Restart to reconnect.');
         return;
       }
-      // These bytes have never reached xterm. Append without resetting its
-      // parser unless the bounded buffer has actually lost part of the stream.
-      if (snapshot.first_sequence > lastSequence + 1) {
-        term?.write('', () => term?.reset());
-      }
-      term?.write(snapshot.output_chunks.join(''));
-      lastSequence = snapshot.sequence;
-      for (const sequence of pendingOutput.keys()) {
-        if (sequence <= lastSequence) pendingOutput.delete(sequence);
-      }
+      applySnapshot(snapshot);
     } catch (e) {
       if (!disposed && attempt === connectAttempt) showError(`Could not restore terminal output: ${e}`);
     } finally {
@@ -158,15 +179,16 @@
   }
 
   async function connect() {
-    if (disposed || !term || !listenersReady) return;
+    if (disposed || !term) return;
     const attempt = ++connectAttempt;
+    const isCurrent = () => !disposed && attempt === connectAttempt;
     lifecycle = 'connecting';
     activeGeneration = null;
     resyncing = false;
     lastSequence = 0;
     pendingOutput.clear();
-    queuedOutput = [];
-    firstLiveSequence.clear();
+    queuedOutput.clear();
+    outputCursor = null;
     queuedExit = [];
     queueOverflow = false;
     waitingExit = null;
@@ -174,35 +196,60 @@
     if (exitTimer) clearTimeout(exitTimer);
     gapTimer = null;
     exitTimer = null;
-    term.write('', () => term?.reset());
+    const reset = new Promise<void>((done) => {
+      term?.write('', () => {
+        if (isCurrent()) term?.reset();
+        done();
+      });
+    });
 
     try {
+      // Take the boundary before any listener can observe live output, then
+      // keep this attempt's buffers through registration and snapshot lookup.
+      const cursor = await api.getPtyOutputCursor(mountedId);
+      if (!isCurrent()) return;
+      outputCursor = cursor;
+      if (!listenersReady) await setupListeners(isCurrent);
+      if (!isCurrent()) return;
+
+      const historyThrough = (generation: number) =>
+        generation === cursor.generation ? cursor.sequence : 0;
+      const latestExit = (minGeneration: number) => queuedExit.reduce<PtyExitEvent | null>(
+        (latest, event) => event.generation >= minGeneration &&
+          (!latest || event.generation > latest.generation) ? event : latest, null
+      );
       let spawnedGeneration: number | null = null;
       let snapshot = await api.getPtySnapshot(mountedId);
-      if (disposed || attempt !== connectAttempt) return;
-      if (!snapshot) {
+      if (!isCurrent()) return;
+      if (!snapshot && !latestExit(cursor.generation)) {
         try {
           spawnedGeneration = await api.ptySpawn(mountedId, mountedCwd || undefined, term.cols, term.rows);
         } catch (spawnError) {
           // Another view may have created the same workspace session between
           // our lookup and spawn. Attach only if it really exists now.
+          if (!isCurrent()) return;
           snapshot = await api.getPtySnapshot(mountedId);
           if (!snapshot) throw spawnError;
         }
-        if (disposed || attempt !== connectAttempt) return;
+        if (!isCurrent()) return;
         snapshot ??= await api.getPtySnapshot(mountedId);
       }
-      if (disposed || attempt !== connectAttempt) return;
+      // Keep onData inactive until queued writes from the old view are drained.
+      await reset;
+      if (!isCurrent()) return;
       if (!snapshot) {
-        const exit = queuedExit.reduce<PtyExitEvent | null>(
-          (latest, event) => !latest || event.generation > latest.generation ? event : latest, null
-        );
+        const exit = latestExit(spawnedGeneration ?? cursor.generation);
         if (exit) {
           activeGeneration = exit.generation;
-          for (const event of queuedOutput.filter((event) => event.generation === exit.generation).sort((a, b) => a.sequence - b.sequence)) {
-            term.write(event.data);
-            lastSequence = event.sequence;
+          lastSequence = historyThrough(exit.generation);
+          const output = [...queuedOutput.values()].filter((event) => event.generation === exit.generation);
+          for (const event of output.sort((a, b) => a.sequence - b.sequence)) {
+            if (event.sequence > lastSequence && event.sequence <= exit.sequence) {
+              appendLive(event.sequence, event.sequence, event.data);
+            }
           }
+          queuedOutput.clear();
+          queuedExit = [];
           receiveExit(exit);
         } else {
           showExit(null);
@@ -211,70 +258,55 @@
       }
 
       activeGeneration = snapshot.generation;
-      lastSequence = snapshot.sequence;
       sessionCwd = snapshot.cwd ?? '';
       lifecycle = 'running';
-      // A freshly spawned shell is all live. On reattachment, only mute the
-      // prefix before the first live event seen while the snapshot was pending.
-      const liveStart = firstLiveSequence.get(snapshot.generation) ?? snapshot.sequence + 1;
-      const historyLength = snapshot.generation === spawnedGeneration
-        ? 0
-        : Math.max(0, liveStart - snapshot.first_sequence);
-      if (historyLength > 0) {
-        replayTerminalSnapshot(term, snapshot.output_chunks.slice(0, historyLength).join(''));
+      const historical = historyThrough(activeGeneration);
+      for (const event of queuedOutput.values()) {
+        if (event.generation === activeGeneration && event.sequence > historical) {
+          pendingOutput.set(event.sequence, event);
+        }
       }
-      term.write(snapshot.output_chunks.slice(historyLength).join(''));
-      for (const event of queuedOutput) receiveOutput(event);
-      queuedOutput = [];
-      firstLiveSequence.clear();
+      queuedOutput.clear();
+      applySnapshot(snapshot, historical);
       const exit = queuedExit.find((event) => event.generation === activeGeneration);
       queuedExit = [];
       if (exit) receiveExit(exit);
-      else if (queueOverflow) void resyncOutput();
+      drainOutput();
+      if (queueOverflow) void resyncOutput();
       if (lifecycle === 'running') {
         fitAddon?.fit();
         void api.ptyResize(mountedId, term.cols, term.rows, activeGeneration).catch(() => {});
       }
     } catch (e) {
-      if (!disposed && attempt === connectAttempt) {
+      if (isCurrent()) {
         lifecycle = 'error';
         showError(String(e));
       }
     }
   }
 
-  async function setupListeners() {
-    if (disposed || subscribing) return;
-    subscribing = true;
+  async function setupListeners(isCurrent: () => boolean) {
     unlistenOutput?.();
     unlistenExit?.();
     unlistenWriteError?.();
     unlistenOutput = null;
     unlistenExit = null;
     unlistenWriteError = null;
-    listenersReady = false;
     try {
       const stopOutput = await api.onPtyOutput(receiveOutput);
-      if (disposed) { stopOutput(); return; }
+      if (!isCurrent()) { stopOutput(); return; }
       unlistenOutput = stopOutput;
       const stopExit = await api.onPtyExit(receiveExit);
-      if (disposed) { stopExit(); return; }
+      if (!isCurrent()) { stopExit(); return; }
       unlistenExit = stopExit;
       const stopWriteError = await api.onPtyWriteError(({ id, generation, message }) => {
         if (!disposed && id === mountedId && generation === activeGeneration) showError(message);
       });
-      if (disposed) { stopWriteError(); return; }
+      if (!isCurrent()) { stopWriteError(); return; }
       unlistenWriteError = stopWriteError;
       listenersReady = true;
-      // Subscribe before querying to avoid losing output during reattachment.
-      await connect();
     } catch (e) {
-      if (!disposed) {
-        lifecycle = 'error';
-        showError(`Could not subscribe to terminal events: ${e}`);
-      }
-    } finally {
-      subscribing = false;
+      throw new Error(`Could not subscribe to terminal events: ${e}`);
     }
   }
 
@@ -347,7 +379,7 @@
     });
     resizeObserver.observe(termElement);
 
-    void setupListeners();
+    void connect();
 
     return () => {
       disposed = true;
@@ -372,7 +404,7 @@
     {#if lifecycle === 'running'}
       <button onclick={endSession}>End Session</button>
     {:else if lifecycle === 'exited' || lifecycle === 'error'}
-      <button onclick={() => listenersReady ? connect() : setupListeners()}>Restart</button>
+      <button onclick={connect}>Restart</button>
     {/if}
   </div>
   <div class="terminal-container" bind:this={termElement}></div>

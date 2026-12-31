@@ -117,6 +117,13 @@ export interface DevServerStatusEvent {
   phase: DevServerInfo['phase'] | 'stopped';
 }
 
+export interface PtyOutputCursor {
+  // Output through this sequence in this generation is historical.
+  // Earlier generations are stale; later generations are all live.
+  generation: number;
+  sequence: number;
+}
+
 export interface PtySnapshot {
   id: string;
   cwd: string | null;

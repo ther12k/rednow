@@ -73,11 +73,18 @@ async function waitFor(predicate) {
   }
 }
 
-function mountPanel(t, component, props, commands) {
+function mountPanel(t, component, props, commands, gateListen) {
   mockIPC((command, args) => {
     assert.ok(Object.hasOwn(commands, command), `unexpected command: ${command}`);
     return commands[command](args);
   }, { shouldMockEvents: true });
+  if (gateListen) {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = (command, args, options) =>
+      command === 'plugin:event|listen'
+        ? gateListen(args.event, () => invoke(command, args, options))
+        : invoke(command, args, options);
+  }
   const target = document.createElement('div');
   document.body.append(target);
   const instance = mount(component, { target, props });
@@ -94,31 +101,39 @@ const id = `pty:${JSON.stringify([cwd, 'term-1'])}`;
 const generation = 42;
 const snapshot = (sequence, output_chunks, first_sequence = 1) =>
   ({ id, cwd, generation, first_sequence, sequence, output_chunks });
-const emitOutput = (sequence, data) => emit('pty:output', { id, generation, sequence, data });
+const emitOutput = (sequence, data, current = generation) =>
+  emit('pty:output', { id, generation: current, sequence, data });
+const emitExit = (sequence, exit_code, current = generation) =>
+  emit('pty:exit', { id, generation: current, sequence, exit_code });
 
-function mountTerminal(t, getSnapshot) {
+function mountTerminal(t, getSnapshot, { history = 0, getCursor, spawn, gateListen } = {}) {
   let term;
   // The panel runs with xterm's real parser, write queue and onData replies;
   // only its canvas/DOM renderer is omitted in the Node test.
   t.mock.method(xterm.Terminal.prototype, 'open', function () { term = this; });
   const sent = [];
   const ready = deferred();
-  mountPanel(t, TerminalPanel, { cwd }, {
+  const target = mountPanel(t, TerminalPanel, { cwd }, {
+    get_pty_output_cursor: getCursor ?? (() => ({ generation, sequence: history })),
     get_pty_snapshot: getSnapshot,
-    pty_spawn: () => generation,
+    pty_spawn: spawn ?? (() => generation),
     pty_write: ({ id: target, data, generation: current }) => sent.push([target, data, current]),
     pty_resize: ready.resolve,
-  });
+  }, gateListen);
+  const line = (index = 0) => term.buffer.active.getLine(index).translateToString(true);
   return {
     sent,
     ready: ready.promise,
     flush: () => new Promise((resolve) => term.write('', resolve)),
-    line: () => term.buffer.active.getLine(0).translateToString(true),
+    line,
+    text: () => Array.from({ length: term.buffer.active.length }, (_, index) => line(index)).join('\n').trimEnd(),
+    status: () => { flushSync(); return target.querySelector('.terminal-status').textContent; },
+    restart: () => { flushSync(); target.querySelector('button').click(); },
   };
 }
 
 test('Terminal reattaches to history without sending historical replies', async (t) => {
-  const terminal = mountTerminal(t, () => snapshot(1, ['history\x1b[6n']));
+  const terminal = mountTerminal(t, () => snapshot(1, ['history\x1b[6n']), { history: 1 });
   await terminal.ready;
   await terminal.flush();
   assert.deepEqual(terminal.sent, []);
@@ -131,7 +146,7 @@ test('Terminal answers a live query overlapping a reattachment snapshot exactly 
   const terminal = mountTerminal(t, () => {
     requested.resolve();
     return initial.promise;
-  });
+  }, { history: 1 });
   await requested.promise;
   await emitOutput(2, '!\x1b[6n');
   initial.resolve(snapshot(2, ['history\x1b[5n', '!\x1b[6n']));
@@ -155,7 +170,7 @@ test('Terminal preserves the live boundary with reordered events and a snapshot 
   const terminal = mountTerminal(t, () => {
     requested.resolve();
     return initial.promise;
-  });
+  }, { history: 10 });
   await requested.promise;
   await emitOutput(13, '?');
   await emitOutput(11, '!\x1b[');
@@ -217,6 +232,237 @@ test('Terminal answers a live query spanning a recovered gap exactly once', asyn
     [id, '\x1b[0n', generation],
   ]);
   assert.equal(terminal.line(), 'already!');
+});
+
+function permutations(items) {
+  if (!items.length) return [[]];
+  return items.flatMap((item, index) => permutations(items.filter((_, other) => other !== index))
+    .map((rest) => [item, ...rest]));
+}
+
+test('Terminal reply matrix: every delivery order for snapshot and three overlapping events', async (t) => {
+  const chunks = ['history\x1b[5n', '!\x1b[', '6n?'];
+  for (const order of permutations(['snapshot', 1, 2, 3])) {
+    await t.test(order.join(' -> '), async (t) => {
+      const requested = deferred();
+      const initial = deferred();
+      const terminal = mountTerminal(t, () => {
+        requested.resolve();
+        return initial.promise;
+      }, { history: 1 });
+      await requested.promise;
+      for (const action of order) {
+        if (action === 'snapshot') {
+          initial.resolve(snapshot(3, chunks));
+          await terminal.ready;
+          await terminal.flush();
+        } else {
+          // Send duplicates both before and after the snapshot wins.
+          await emitOutput(action, chunks[action - 1]);
+          await emitOutput(action, chunks[action - 1]);
+        }
+      }
+      await terminal.flush();
+      assert.deepEqual(terminal.sent, [[id, '\x1b[1;9R', generation]]);
+      assert.equal(terminal.line(), 'history!?');
+    });
+  }
+});
+
+test('Terminal reply matrix: output during each listener registration', async (t) => {
+  for (const listener of ['pty:output', 'pty:exit', 'pty:write-error']) {
+    for (const timing of ['before installation', 'before acknowledgement']) {
+      for (const captured of [true, false]) {
+        // If the event cannot be delivered, the snapshot is its only source.
+        if (!captured && listener === 'pty:output' && timing === 'before installation') continue;
+        await t.test(`${listener} ${timing}, ${captured ? 'snapshot overlap' : 'event only'}`, async (t) => {
+          const entered = deferred();
+          const resume = deferred();
+          const chunks = ['history\x1b[5n', '!\x1b[6n'];
+          const terminal = mountTerminal(t, () => captured ? snapshot(2, chunks) : snapshot(1, chunks.slice(0, 1)), {
+            history: 1,
+            gateListen: async (event, register) => {
+              if (event !== listener) return register();
+              const handler = timing === 'before acknowledgement' ? await register() : null;
+              entered.resolve();
+              await resume.promise;
+              return handler ?? register();
+            },
+          });
+          await entered.promise;
+          await emitOutput(2, chunks[1]);
+          resume.resolve();
+          await terminal.ready;
+          await terminal.flush();
+          assert.deepEqual(terminal.sent, [[id, '\x1b[1;9R', generation]]);
+          assert.equal(terminal.line(), 'history!');
+        });
+      }
+    }
+  }
+});
+
+test('Terminal queue overflow does not move the cursor or mute a live query', async (t) => {
+  const requested = deferred();
+  const initial = deferred();
+  const chunks = ['history\x1b[5n', '!\x1b[6n', ...Array(258).fill('x')];
+  const terminal = mountTerminal(t, ({ afterSequence }) => {
+    if (afterSequence === undefined) {
+      requested.resolve();
+      return initial.promise;
+    }
+    assert.equal(afterSequence, chunks.length);
+    return snapshot(chunks.length, [], chunks.length + 1);
+  }, { history: 1 });
+  await requested.promise;
+  for (let i = 1; i < chunks.length; i++) await emitOutput(i + 1, chunks[i]);
+  initial.resolve(snapshot(chunks.length, chunks));
+  await terminal.ready;
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;9R', generation]]);
+  assert.equal(terminal.text().replaceAll('\n', ''), `history!${'x'.repeat(258)}`);
+});
+
+test('Terminal merges available events when an initial snapshot is truncated', async (t) => {
+  const requested = deferred();
+  const initial = deferred();
+  const terminal = mountTerminal(t, () => {
+    requested.resolve();
+    return initial.promise;
+  }, { history: 1 });
+  await requested.promise;
+  // Sequence 3 was evicted by the backend and did not reach the listener.
+  await emitOutput(2, 'retained\x1b[6n\x1b[');
+  await emitOutput(4, '6n!');
+  initial.resolve(snapshot(4, ['6n!'], 4));
+  await terminal.ready;
+  await emitOutput(2, 'retained\x1b[6n\x1b[');
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;9R', generation]]);
+  assert.equal(terminal.line(), 'retained6n!');
+});
+
+test('Terminal preserves a query split across the history/live boundary', async (t) => {
+  const terminal = mountTerminal(t, () =>
+    snapshot(11, ['history\x1b[5n\x1b[', '6n!'], 10), { history: 10 });
+  await terminal.ready;
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;8R', generation]]);
+  assert.equal(terminal.line(), 'history!');
+});
+
+test('Terminal puts a reordered exit after the last output, without duplicating the tail', async (t) => {
+  const terminal = mountTerminal(t, () => snapshot(2, ['history\x1b[5n', '!\x1b[6n']), { history: 1 });
+  await terminal.ready;
+  await terminal.flush();
+  await emitExit(4, 7);
+  await emitOutput(4, 'tail');
+  assert.equal(terminal.status(), 'stopping');
+  await emitOutput(3, ' ');
+  await emitOutput(4, 'tail');
+  await emitExit(4, 7);
+  await terminal.flush();
+  assert.equal(terminal.status(), 'exited');
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;9R', generation]]);
+  assert.match(terminal.text(), /^history! tail\n+\[Shell exited \(code 7\)/);
+  assert.equal(terminal.text().match(/\[Shell exited/g).length, 1);
+});
+
+test('Terminal retains exit and output during initial subscription without spawning a replacement', async (t) => {
+  const entered = deferred();
+  const resume = deferred();
+  const terminal = mountTerminal(t, () => null, {
+    history: 1,
+    spawn: () => assert.fail('the exited generation should be shown before restarting'),
+    gateListen: async (event, register) => {
+      if (event !== 'pty:write-error') return register();
+      entered.resolve();
+      await resume.promise;
+      return register();
+    },
+  });
+  await entered.promise;
+  await emitOutput(2, 'tail');
+  await emitExit(2, 7);
+  resume.resolve();
+  await waitFor(() => terminal.status() === 'exited');
+  await terminal.flush();
+  assert.match(terminal.text(), /^tail\n+\[Shell exited \(code 7\)/);
+  assert.deepEqual(terminal.sent, []);
+});
+
+test('Terminal does not mistake a stale exit for a newly starting session', async (t) => {
+  const requested = deferred();
+  const initial = deferred();
+  let spawned = 0;
+  const terminal = mountTerminal(t, () => {
+    if (spawned) return snapshot(1, ['new\x1b[6n']);
+    requested.resolve();
+    return initial.promise;
+  }, {
+    spawn: () => { spawned++; return generation; },
+  });
+  await requested.promise;
+  await emitOutput(1, 'stale\x1b[6n', generation - 1);
+  await emitExit(1, 9, generation - 1);
+  initial.resolve(null);
+  await terminal.ready;
+  await terminal.flush();
+  assert.equal(spawned, 1);
+  assert.equal(terminal.status(), 'running');
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;4R', generation]]);
+  assert.equal(terminal.line(), 'new');
+});
+
+test('Terminal restart ignores old events and an in-flight snapshot from the previous attempt', async (t) => {
+  let current = generation - 1;
+  const requested = deferred();
+  const previous = deferred();
+  const terminal = mountTerminal(t, ({ afterSequence }) => {
+    if (afterSequence !== undefined) {
+      requested.resolve();
+      return previous.promise;
+    }
+    return current === generation
+      ? snapshot(1, ['new\x1b[6n'])
+      : { ...snapshot(1, ['old']), generation: current };
+  }, { getCursor: () => ({ generation: current, sequence: current === generation ? 0 : 1 }) });
+  await terminal.ready;
+  await emitOutput(3, 'unseen', current);
+  await requested.promise;
+  await emitExit(1, 7, current);
+  assert.equal(terminal.status(), 'exited');
+
+  current = generation;
+  terminal.restart();
+  await emitExit(3, 9, generation - 1);
+  await emitOutput(4, 'stale\x1b[6n', generation - 1);
+  await waitFor(() => terminal.status() === 'running');
+  previous.resolve({ ...snapshot(3, ['oldReply\x1b[6n', 'unseen'], 2), generation: generation - 1 });
+  await emitExit(4, 9, generation - 1);
+  await terminal.flush();
+  assert.equal(terminal.status(), 'running');
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;4R', generation]]);
+  assert.equal(terminal.line(), 'new');
+});
+
+test('Terminal restart cannot send a reply from an old xterm write to the new shell', async (t) => {
+  let current = generation - 1;
+  const terminal = mountTerminal(t, () => current === generation
+    ? snapshot(1, ['new\x1b[6n'])
+    : { ...snapshot(1, ['old']), generation: current }, {
+    getCursor: () => ({ generation: current, sequence: current === generation ? 0 : 1 }),
+  });
+  await terminal.ready;
+  await terminal.flush();
+  await emitOutput(2, ' queued\x1b[5n', current);
+  await emitExit(2, 7, current);
+  current = generation;
+  terminal.restart();
+  await waitFor(() => terminal.status() === 'running');
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [[id, '\x1b[1;4R', generation]]);
+  assert.equal(terminal.line(), 'new');
 });
 
 test('Preview withdraws a lost endpoint and follows only the verified replacement', async (t) => {

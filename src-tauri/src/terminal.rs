@@ -141,6 +141,12 @@ struct TerminalWriteErrorEvent {
 }
 
 #[derive(Debug, Serialize, Clone)]
+pub struct TerminalOutputCursor {
+    generation: u64,
+    sequence: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct TerminalSnapshot {
     pub id: String,
     pub cwd: Option<String>,
@@ -599,6 +605,23 @@ impl TerminalState {
         self.output_since(id, 0)
     }
 
+    fn output_cursor(&self, id: &str) -> TerminalOutputCursor {
+        let registry = self.registry.lock().unwrap();
+        if let Some(session) = registry.sessions.get(id) {
+            TerminalOutputCursor {
+                generation: session.generation,
+                sequence: session.sequence,
+            }
+        } else {
+            // No current session: only generations created after this lookup
+            // are eligible, and all their output is live.
+            TerminalOutputCursor {
+                generation: registry.next_generation.wrapping_add(1),
+                sequence: 0,
+            }
+        }
+    }
+
     fn output_since(&self, id: &str, after_sequence: u64) -> Option<TerminalSnapshot> {
         let registry = self.registry.lock().unwrap();
         registry.sessions.get(id).map(|session| {
@@ -724,6 +747,14 @@ pub fn list_pty_sessions(state: tauri::State<TerminalState>) -> Vec<String> {
         .collect();
     ids.sort();
     ids
+}
+
+#[tauri::command]
+pub fn get_pty_output_cursor(
+    state: tauri::State<TerminalState>,
+    id: String,
+) -> TerminalOutputCursor {
+    state.output_cursor(&id)
 }
 
 #[tauri::command]
@@ -902,17 +933,18 @@ mod tests {
         let snapshot = state.snapshot("test").unwrap();
         assert!(snapshot.sequence >= snapshot.first_sequence);
         assert!(snapshot.output_chunks.concat().contains("hello-pty"));
-        state
-            .write("test", snapshot.generation, "\n".into())
-            .unwrap();
+        let cursor = state.output_cursor("test");
+        assert_eq!(cursor.generation, snapshot.generation);
+        assert!(cursor.sequence >= snapshot.sequence);
+        state.write("test", cursor.generation, "\n".into()).unwrap();
         wait_until(|| {
             state
-                .output_since("test", snapshot.sequence)
+                .output_since("test", cursor.sequence)
                 .is_some_and(|suffix| suffix.output_chunks.concat().contains("new-pty"))
         });
-        let suffix = state.output_since("test", snapshot.sequence).unwrap();
-        assert_eq!(suffix.generation, snapshot.generation);
-        assert_eq!(suffix.first_sequence, snapshot.sequence + 1);
+        let suffix = state.output_since("test", cursor.sequence).unwrap();
+        assert_eq!(suffix.generation, cursor.generation);
+        assert_eq!(suffix.first_sequence, cursor.sequence + 1);
         assert!(!suffix.output_chunks.concat().contains("hello-pty"));
         assert_eq!(
             suffix.output_chunks,
@@ -929,6 +961,9 @@ mod tests {
             .unwrap();
         wait_until(|| !exits.lock().unwrap().is_empty());
         assert!(state.snapshot("test").is_none());
+        let next_cursor = state.output_cursor("test");
+        assert!(next_cursor.generation > cursor.generation);
+        assert_eq!(next_cursor.sequence, 0);
         let exit = exits.lock().unwrap()[0].clone();
         assert_eq!(exit.generation, snapshot.generation);
         assert_eq!(exit.exit_code, 7);
