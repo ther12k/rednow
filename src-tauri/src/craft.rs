@@ -1975,6 +1975,7 @@ mod capture_tests {
                 "https://example.invalid/".into(),
                 "/fixture/capture".into(),
             );
+            guard.stop_and_reap();
             let mut events = Vec::new();
             loop {
                 let event = rx
