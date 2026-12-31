@@ -153,10 +153,9 @@ export const api = {
   startDevServer: (
     id: string,
     workspacePath: string,
-    command: string,
-    port: number
+    command: string
   ): Promise<void> =>
-    invoke('start_dev_server', { id, workspacePath, command, port }),
+    invoke('start_dev_server', { id, workspacePath, command }),
 
   stopDevServer: (id: string, workspacePath: string, generation: number): Promise<void> =>
     invoke('stop_dev_server', { id, workspacePath, generation }),

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
-  import type { DevServerConfig } from '../lib/types';
+  import type { DevServerConfig, DevServerInfo } from '../lib/types';
 
   let {
     workspacePath = '',
@@ -11,10 +11,8 @@
     onPreviewUrl?: (url: string) => void;
   } = $props();
 
-  type RunningServer = { id: string; command: string; port: number; generation: number };
-
   let configs = $state<DevServerConfig[]>([]);
-  let runningServers = $state<Record<string, RunningServer>>({});
+  let runningServers = $state<Record<string, DevServerInfo>>({});
   let pending = $state<Record<string, boolean>>({});
   let bufferedLogs = $state<string[]>([]);
   let notices = $state<string[]>([]);
@@ -35,13 +33,13 @@
   let clearedHistories: Record<string, string[]> = {};
 
   // Keep active servers visible and stoppable even if their script was removed
-  // or its detected command/port changed while the process was running.
+    // or its detected command changed while the process was running.
   let visibleConfigs = $derived.by(() => {
     const result = [...configs];
     const labels = new Set(result.map((cfg) => cfg.label));
     for (const server of Object.values(runningServers)) {
       if (!labels.has(server.id)) {
-        result.push({ label: server.id, command: server.command, port: server.port, framework: '' });
+        result.push({ label: server.id, command: server.command, framework: '' });
       }
     }
     return result;
@@ -202,7 +200,7 @@
     if (!path || pending[cfg.label]) return;
     pending[cfg.label] = true;
     try {
-      await api.startDevServer(cfg.label, path, cfg.command, cfg.port);
+      await api.startDevServer(cfg.label, path, cfg.command);
     } catch (e) {
       if (current(path, version)) note(`>>> Error starting ${cfg.label}: ${e}`);
     } finally {
@@ -237,8 +235,7 @@
     notices = [];
   }
 
-  function openPreview(port: number) {
-    const url = `http://localhost:${port}`;
+  function openPreview(url: string) {
     if (onPreviewUrl) onPreviewUrl(url);
     else api.openExternalUrl(url).catch((err) => console.error('Failed to open external preview:', err));
   }
@@ -260,17 +257,21 @@
     {:else}
       {#each visibleConfigs as cfg (cfg.label)}
         {@const server = runningServers[cfg.label]}
-        <div class="config-card" class:running={!!server}>
+        <div class="config-card" class:running={server?.phase === 'ready'}>
           <div class="card-info">
             <span class="cfg-name">{cfg.label}</span>
-            <span class="cfg-cmd">{server?.command ?? cfg.command} (port {server?.port ?? cfg.port})</span>
+            <span class="cfg-cmd">{server?.command ?? cfg.command}</span>
+            {#if server}
+              <span class="cfg-cmd" role="status">{server.url ?? (server.phase === 'starting' ? 'Starting...' : 'Preview URL not verified')}</span>
+            {/if}
           </div>
 
           <div class="card-actions">
             {#if server}
-              <button class="btn-preview" onclick={() => openPreview(server.port)}>
-                🌐 Preview (:{server.port})
-              </button>
+              {@const url = server.url}
+              {#if url}
+                <button class="btn-preview" onclick={() => openPreview(url)}>🌐 Preview</button>
+              {/if}
               <button class="btn-stop" disabled={!!pending[cfg.label]} onclick={() => stopServer(cfg)}>
                 ⏹ Stop
               </button>

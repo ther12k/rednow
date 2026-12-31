@@ -85,14 +85,14 @@ export interface CreateWorktreeResult {
 export interface DevServerConfig {
   label: string;
   command: string;
-  port: number;
   framework: string;
 }
 
 export interface DevServerInfo {
   id: string;
   command: string;
-  port: number;
+  phase: 'starting' | 'ready' | 'unverified';
+  url: string | null;
   generation: number;
 }
 
@@ -112,8 +112,7 @@ export interface DevServerStatusEvent {
   id: string;
   workspace_path: string;
   generation: number;
-  running: boolean;
-  port: number;
+  phase: DevServerInfo['phase'] | 'stopped';
 }
 
 export interface PtySnapshot {

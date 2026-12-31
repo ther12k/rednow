@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { DevServerConfig } from '../lib/types';
+  import type { DevServerInfo } from '../lib/types';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { captureState } from '../lib/captureState.svelte';
   import CaptureInspector from './CaptureInspector.svelte';
@@ -15,8 +15,7 @@
     onReviewBrief: (workspace: string, brief: string) => void;
   } = $props();
 
-  let configs = $state<DevServerConfig[]>([]);
-  let runningIds = $state<Set<string>>(new Set());
+  let readyServers = $state<DevServerInfo[]>([]);
   // Navigation state starts empty; the initialUrl effect below drives the first load
   let urlInput = $state('');
   let currentUrl = $state('');
@@ -35,9 +34,8 @@
   let autoReload = $state(true);
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
-  let configRequestId = 0;
   let serverSnapshotRequestId = 0;
-  let serverEventVersion = 0;
+  let serverWorkspace: string | null = null;
   let observedWorkspace = $state<string | null>(null);
   // WebKitGTK cannot reliably distinguish iframe-originated Tauri IPC from
   // the privileged app window. Keep arbitrary pages external on Linux.
@@ -119,34 +117,14 @@
     }, 800);
   }
 
-  async function loadConfigs(path: string) {
-    const thisRequest = ++configRequestId;
-    configs = [];
-    if (!path) return;
-    try {
-      const result = await api.detectDevServers(path);
-      if (!disposed && thisRequest === configRequestId && path === workspacePath) {
-        configs = result;
-      }
-    } catch {
-      if (!disposed && thisRequest === configRequestId && path === workspacePath) {
-        configs = [];
-      }
-    }
-  }
-
   async function loadServerStatus(path: string) {
     const request = ++serverSnapshotRequestId;
-    const version = serverEventVersion;
     if (!path) return;
     try {
       const snapshot = await api.getDevServerSnapshot(path);
       if (disposed || request !== serverSnapshotRequestId || path !== workspacePath) return;
-      if (version !== serverEventVersion) {
-        void loadServerStatus(path);
-        return;
-      }
-      runningIds = new Set(snapshot.servers.map((server) => server.id));
+      serverWorkspace = snapshot.workspace_path;
+      readyServers = snapshot.servers.filter((server) => server.phase === 'ready' && server.url);
     } catch (error) {
       if (!disposed && request === serverSnapshotRequestId) {
         console.error('Failed to load dev server status:', error);
@@ -185,9 +163,9 @@
     iframeKey++;
   }
 
-  function onServerSelect(label: string) {
-    const cfg = configs.find((c) => c.label === label);
-    if (cfg) navigate(`http://localhost:${cfg.port}`);
+  function onServerSelect(id: string) {
+    const url = readyServers.find((server) => server.id === id)?.url;
+    if (url) navigate(url);
   }
 
   async function retainListener(
@@ -207,8 +185,7 @@
     try {
       if (!(await retainListener(
         () => api.onDevServerStatus((payload) => {
-          if (disposed || payload.workspace_path !== workspacePath) return;
-          serverEventVersion++;
+          if (disposed || (serverWorkspace && payload.workspace_path !== serverWorkspace)) return;
           void loadServerStatus(workspacePath);
         }),
         (unlisten) => (unlistenStatus = unlisten)
@@ -232,7 +209,6 @@
 
   onDestroy(() => {
     disposed = true;
-    configRequestId++;
     serverSnapshotRequestId++;
     clearReloadTimer();
     if (unlistenStatus) unlistenStatus();
@@ -252,9 +228,8 @@
       inspectCapture = '';
       captureIds = [];
       mode = 'page';
-      runningIds = new Set();
-      serverEventVersion++;
-      void loadConfigs(path);
+      readyServers = [];
+      serverWorkspace = null;
       void loadServerStatus(path);
     }
 
@@ -318,17 +293,15 @@
       <button onclick={reload} disabled={!currentUrl} title="Reload">⟳</button>
     </div>
 
-    {#if configs.length > 0}
+    {#if readyServers.length > 0}
       <select
         class="server-select"
         onchange={(e) => onServerSelect(e.currentTarget.value)}
-        title="Running servers first — pick to preview"
+        title="Preview a ready server"
       >
         <option value="">Server…</option>
-        {#each [...configs].sort((a, b) => Number(runningIds.has(b.label)) - Number(runningIds.has(a.label))) as cfg}
-          <option value={cfg.label}>
-            {runningIds.has(cfg.label) ? '● ' : ''}{cfg.label}
-          </option>
+        {#each readyServers as server (server.id)}
+          <option value={server.id}>{server.id}</option>
         {/each}
       </select>
     {/if}

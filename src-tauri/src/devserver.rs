@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,6 @@ use tauri::{AppHandle, Emitter};
 pub struct DevServerConfig {
     pub label: String,
     pub command: String,
-    pub port: u16,
     pub framework: String,
 }
 
@@ -30,15 +30,24 @@ pub struct DevServerStatusEvent {
     pub id: String,
     pub workspace_path: String,
     pub generation: u64,
-    pub running: bool,
-    pub port: u16,
+    pub phase: ServerPhase,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerPhase {
+    Starting,
+    Ready,
+    Unverified,
+    Stopped,
 }
 
 #[derive(Debug, Serialize, Clone)]
 pub struct DevServerInfo {
     pub id: String,
     pub command: String,
-    pub port: u16,
+    pub phase: ServerPhase,
+    pub url: Option<String>,
     pub generation: u64,
 }
 
@@ -77,8 +86,23 @@ impl ServerKey {
 struct ActiveServer {
     child: Child,
     command: String,
-    port: u16,
+    phase: ServerPhase,
+    endpoint: Option<tauri::Url>,
+    started: Instant,
     generation: u64,
+}
+
+impl ActiveServer {
+    fn info(&self, key: &ServerKey) -> DevServerInfo {
+        DevServerInfo {
+            id: key.id.clone(),
+            command: self.command.clone(),
+            phase: self.phase,
+            url: self.endpoint.as_ref().filter(|_| self.phase == ServerPhase::Ready)
+                .map(|url| url.as_str().to_string()),
+            generation: self.generation,
+        }
+    }
 }
 
 struct ServerLogs {
@@ -126,6 +150,60 @@ const MAX_LOG_LINE_BYTES: u64 = 4096;
 const MAX_LOG_HISTORIES: usize = 100;
 const MONITOR_INTERVAL: Duration = Duration::from_millis(100);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const STARTUP_NOTICE: Duration = Duration::from_secs(30);
+
+fn advertised_endpoint(line: &str) -> Option<tauri::Url> {
+    // Frameworks such as Vite colorize their startup banner.
+    let mut plain = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        } else {
+            plain.push(ch);
+        }
+    }
+    let lower = plain.to_ascii_lowercase();
+    let tail = ["local:", "starting development server at", "listening on", "server running on"]
+        .iter()
+        .find_map(|marker| {
+            let (_, tail) = lower.split_once(*marker)?;
+            Some(&plain[plain.len() - tail.len()..])
+        })?;
+    let raw = tail.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '[' | '('))
+        .split_whitespace().next()?.trim_end_matches([']', ')', '.', ',']);
+    let mut url = tauri::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    match url.host_str()? {
+        "0.0.0.0" => url.set_host(Some("127.0.0.1")).ok()?,
+        "[::]" => url.set_host(Some("[::1]")).ok()?,
+        "localhost" | "127.0.0.1" | "[::1]" => {}
+        _ => return None,
+    }
+    url.port_or_known_default().filter(|&port| port != 0)?;
+    Some(url)
+}
+
+fn endpoint_listens(url: &tauri::Url) -> bool {
+    let Some(port) = url.port_or_known_default() else { return false };
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let addresses: &[IpAddr] = match url.host_str() {
+        Some("localhost") => &[v4, v6],
+        Some("127.0.0.1") => &[v4],
+        Some("[::1]") => &[v6],
+        _ => return false,
+    };
+    addresses.iter().any(|&addr| {
+        TcpStream::connect_timeout(&SocketAddr::new(addr, port), MONITOR_INTERVAL).is_ok()
+    })
+}
 
 fn canonical_workspace(path: &str) -> Result<PathBuf, String> {
     if path.trim().is_empty() {
@@ -177,13 +255,12 @@ fn registered_key(state: &DevServerState, path: &str, id: String) -> Result<Serv
     })
 }
 
-fn emit_status(events: &ServerEvents, key: &ServerKey, generation: u64, running: bool, port: u16) {
+fn emit_status(events: &ServerEvents, key: &ServerKey, generation: u64, phase: ServerPhase) {
     (events.status)(DevServerStatusEvent {
         id: key.id.clone(),
         workspace_path: key.workspace_string(),
         generation,
-        running,
-        port,
+        phase,
     });
 }
 
@@ -361,7 +438,6 @@ impl DevServerState {
         &self,
         key: ServerKey,
         command: String,
-        port: u16,
         events: ServerEvents,
     ) -> Result<(), String> {
         let parts: Vec<&str> = command.split_whitespace().collect();
@@ -380,7 +456,7 @@ impl DevServerState {
                         let old = registry.servers.remove(&key).unwrap();
                         append_log(&mut registry, &events, &key, old.generation,
                             "[rednow] Server process exited. Descendants that outlived it may still be running.".to_string());
-                        emit_status(&events, &key, old.generation, false, old.port);
+                        emit_status(&events, &key, old.generation, ServerPhase::Stopped);
                     }
                     Ok(None) => {
                         return Err(format!(
@@ -428,12 +504,14 @@ impl DevServerState {
                 ActiveServer {
                     child,
                     command,
-                    port,
+                    phase: ServerPhase::Starting,
+                    endpoint: None,
+                    started: Instant::now(),
                     generation,
                 },
             );
             trim_log_histories(&mut registry);
-            emit_status(&events, &key, generation, true, port);
+            emit_status(&events, &key, generation, ServerPhase::Starting);
             (generation, stdout, stderr)
         };
 
@@ -447,16 +525,36 @@ impl DevServerState {
                 let Some(server) = registry.servers.get_mut(&monitor_key) else { break; };
                 if server.generation != generation { break; }
                 match poll_server(&mut server.child) {
-                    Ok(None) => continue,
+                    Ok(None) => {}
                     Ok(Some(status)) => {
-                        let server = registry.servers.remove(&monitor_key).unwrap();
+                        registry.servers.remove(&monitor_key);
                         append_log(&mut registry, &monitor_events, &monitor_key, generation,
                             format!("[rednow] Server process exited ({status}). Descendants that outlived it may still be running."));
-                        emit_status(&monitor_events, &monitor_key, generation, false, server.port);
+                        emit_status(&monitor_events, &monitor_key, generation, ServerPhase::Stopped);
                         trim_log_histories(&mut registry);
                         break;
                     }
-                    Err(e) => log::warn!("Could not check dev-server process: {e}"),
+                    Err(e) => {
+                        log::warn!("Could not check dev-server process: {e}");
+                        continue;
+                    }
+                }
+                if server.phase == ServerPhase::Ready { continue; }
+                if server.phase == ServerPhase::Starting && server.started.elapsed() >= STARTUP_NOTICE {
+                    server.phase = ServerPhase::Unverified;
+                    append_log(&mut registry, &monitor_events, &monitor_key, generation,
+                        "[rednow] No listening loopback URL verified yet. Check the logs or enter a URL manually.".to_string());
+                    emit_status(&monitor_events, &monitor_key, generation, ServerPhase::Unverified);
+                }
+                let endpoint = registry.servers[&monitor_key].endpoint.clone();
+                drop(registry);
+                let Some(endpoint) = endpoint.filter(endpoint_listens) else { continue; };
+                let mut registry = monitor_registry.lock().unwrap();
+                let Some(server) = registry.servers.get_mut(&monitor_key) else { break; };
+                if server.generation != generation { break; }
+                if server.endpoint.as_ref() == Some(&endpoint) {
+                    server.phase = ServerPhase::Ready;
+                    emit_status(&monitor_events, &monitor_key, generation, ServerPhase::Ready);
                 }
             }
         });
@@ -495,12 +593,22 @@ impl DevServerState {
                                             bytes.pop();
                                         }
                                     }
+                                    let line = String::from_utf8_lossy(&bytes);
+                                    let endpoint = advertised_endpoint(&line);
+                                    let mut registry = registry.lock().unwrap();
+                                    if let Some(server) = registry.servers.get_mut(&output_key)
+                                        && server.generation == generation
+                                        && server.phase != ServerPhase::Ready
+                                        && endpoint.is_some()
+                                    {
+                                        server.endpoint = endpoint;
+                                    }
                                     append_log(
-                                        &mut registry.lock().unwrap(),
+                                        &mut registry,
                                         &output_events,
                                         &output_key,
                                         generation,
-                                        format!("{prefix}{}", String::from_utf8_lossy(&bytes)),
+                                        format!("{prefix}{line}"),
                                     );
                                 }
                             }
@@ -537,7 +645,7 @@ impl DevServerState {
             server.generation,
             "[rednow] Server stopped.".to_string(),
         );
-        emit_status(events, key, server.generation, false, server.port);
+        emit_status(events, key, server.generation, ServerPhase::Stopped);
         trim_log_histories(&mut registry);
         match warning {
             Some(warning) => Err(warning),
@@ -551,12 +659,7 @@ impl DevServerState {
             .servers
             .iter()
             .filter(|(key, _)| key.workspace == workspace)
-            .map(|(key, server)| DevServerInfo {
-                id: key.id.clone(),
-                command: server.command.clone(),
-                port: server.port,
-                generation: server.generation,
-            })
+            .map(|(key, server)| server.info(key))
             .collect();
         servers.sort_by(|a, b| a.id.cmp(&b.id));
         DevServerSnapshot {
@@ -613,28 +716,22 @@ pub fn detect_dev_servers(workspace_path: String) -> Result<Vec<DevServerConfig>
                         if name == "dev" || name == "start" || name == "serve" || name == "preview"
                         {
                             let cmd_str = cmd_val.as_str().unwrap_or("");
-                            let mut port = 3000;
-                            let mut framework = "Node.js".to_string();
-
-                            if cmd_str.contains("vite") {
-                                port = 5173;
-                                framework = "Vite".to_string();
+                            let framework = if cmd_str.contains("vite") {
+                                "Vite"
                             } else if cmd_str.contains("next") {
-                                port = 3000;
-                                framework = "Next.js".to_string();
+                                "Next.js"
                             } else if cmd_str.contains("astro") {
-                                port = 4321;
-                                framework = "Astro".to_string();
+                                "Astro"
                             } else if cmd_str.contains("nuxt") {
-                                port = 3000;
-                                framework = "Nuxt".to_string();
-                            }
+                                "Nuxt"
+                            } else {
+                                "Node.js"
+                            };
 
                             configs.push(DevServerConfig {
                                 label: format!("{} ({})", name, framework),
                                 command: format!("{} {}", runner, name),
-                                port,
-                                framework,
+                                framework: framework.to_string(),
                             });
                         }
                     }
@@ -648,7 +745,6 @@ pub fn detect_dev_servers(workspace_path: String) -> Result<Vec<DevServerConfig>
         configs.push(DevServerConfig {
             label: "Django runserver".to_string(),
             command: "python manage.py runserver".to_string(),
-            port: 8000,
             framework: "Django".to_string(),
         });
     }
@@ -658,7 +754,6 @@ pub fn detect_dev_servers(workspace_path: String) -> Result<Vec<DevServerConfig>
         configs.push(DevServerConfig {
             label: "Rails server".to_string(),
             command: "bin/rails server".to_string(),
-            port: 3000,
             framework: "Rails".to_string(),
         });
     }
@@ -668,7 +763,6 @@ pub fn detect_dev_servers(workspace_path: String) -> Result<Vec<DevServerConfig>
         configs.push(DevServerConfig {
             label: "Laravel serve".to_string(),
             command: "php artisan serve".to_string(),
-            port: 8000,
             framework: "Laravel".to_string(),
         });
     }
@@ -678,7 +772,6 @@ pub fn detect_dev_servers(workspace_path: String) -> Result<Vec<DevServerConfig>
         configs.push(DevServerConfig {
             label: "Go run".to_string(),
             command: "go run .".to_string(),
-            port: 8080,
             framework: "Go".to_string(),
         });
     }
@@ -693,12 +786,10 @@ pub fn start_dev_server(
     id: String,
     workspace_path: String,
     command: String,
-    port: u16,
 ) -> Result<(), String> {
     state.start(
         server_key(&workspace_path, id)?,
         command,
-        port,
         ServerEvents::for_app(app),
     )
 }
@@ -749,12 +840,7 @@ pub fn list_dev_server_snapshots(state: tauri::State<DevServerState>) -> Vec<Dev
         by_workspace
             .entry(key.workspace.clone())
             .or_default()
-            .push(DevServerInfo {
-                id: key.id.clone(),
-                command: server.command.clone(),
-                port: server.port,
-                generation: server.generation,
-            });
+            .push(server.info(key));
     }
     let mut snapshots: Vec<_> = by_workspace
         .into_iter()
@@ -857,6 +943,55 @@ mod tests {
     }
 
     #[test]
+    fn startup_banners_use_the_announced_loopback_endpoint() {
+        let cases = [
+            ("\x1b[32m  ➜  Local:   \x1b[0mhttp://localhost:1420/", "http://localhost:1420/"),
+            ("- Local: https://localhost:5174/app", "https://localhost:5174/app"),
+            ("Starting development server at http://0.0.0.0:8765/", "http://127.0.0.1:8765/"),
+            ("INFO Server running on [http://127.0.0.1:8012].", "http://127.0.0.1:8012/"),
+            ("Listening on http://[::]:9292", "http://[::1]:9292/"),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(advertised_endpoint(line).unwrap().as_str(), expected, "{line}");
+        }
+        for line in [
+            "Network: http://127.0.0.1:1420",
+            "Local: http://192.168.1.1:5173",
+            "Local: http://user:password@localhost:5173",
+            "Local: http://localhost:0",
+            "Local: file:///tmp",
+        ] {
+            assert!(advertised_endpoint(line).is_none(), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readiness_waits_for_the_announced_port_to_listen() {
+        let dir = TestDir::new();
+        let address = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap().local_addr().unwrap();
+        let url = format!("http://{address}/");
+        let script = dir.0.join("announce.sh");
+        fs::write(&script, format!("printf '%s\\n' 'Local: {url}'\nexec sleep 30\n")).unwrap();
+        let key = server_key(dir.0.to_str().unwrap(), "dev".into()).unwrap();
+        let state = DevServerState::default();
+        let (events, statuses) = events();
+        state.start(key.clone(), format!("sh {}", script.display()), events.clone()).unwrap();
+        wait_until(|| state.registry.lock().unwrap().servers[&key].endpoint.is_some());
+        let first = &state.snapshot(&key.workspace).servers[0];
+        assert_eq!(first.phase, ServerPhase::Starting);
+        assert!(first.url.is_none());
+        let listener = std::net::TcpListener::bind(address).unwrap();
+        wait_until(|| state.snapshot(&key.workspace).servers[0].phase == ServerPhase::Ready);
+        assert_eq!(state.snapshot(&key.workspace).servers[0].url.as_deref(), Some(url.as_str()));
+        state.stop(&key, first.generation, &events).unwrap();
+        drop(listener);
+        let phases: Vec<_> = statuses.lock().unwrap().iter().map(|status| status.phase).collect();
+        assert_eq!(phases, vec![ServerPhase::Starting, ServerPhase::Ready, ServerPhase::Stopped]);
+    }
+
+    #[test]
     fn retained_log_history_is_bounded_by_bytes() {
         let key = ServerKey {
             workspace: PathBuf::from("workspace"),
@@ -902,15 +1037,15 @@ mod tests {
         let state = DevServerState::default();
         let (events, _) = events();
         state
-            .start(a.clone(), "sleep 30".into(), 3000, events.clone())
+            .start(a.clone(), "sleep 30".into(), events.clone())
             .unwrap();
         assert!(
             state
-                .start(alias_key, "sleep 30".into(), 3000, events.clone())
+                .start(alias_key, "sleep 30".into(), events.clone())
                 .is_err()
         );
         state
-            .start(b.clone(), "sleep 30".into(), 4000, events.clone())
+            .start(b.clone(), "sleep 30".into(), events.clone())
             .unwrap();
         let generation_a = state.snapshot(&a.workspace).servers[0].generation;
         let generation_b = state.snapshot(&b.workspace).servers[0].generation;
@@ -936,7 +1071,7 @@ mod tests {
         let state = DevServerState::default();
         let (events, _) = events();
         state
-            .start(key.clone(), "sleep 30".into(), 3000, events.clone())
+            .start(key.clone(), "sleep 30".into(), events.clone())
             .unwrap();
         let generation = state.snapshot(&key.workspace).servers[0].generation;
         fs::rename(&original, &renamed).unwrap();
@@ -973,7 +1108,7 @@ mod tests {
                 let barrier = barrier.clone();
                 thread::spawn(move || {
                     barrier.wait();
-                    state.start(key, "sleep 30".into(), 3000, events).is_ok()
+                    state.start(key, "sleep 30".into(), events).is_ok()
                 })
             })
             .collect();
@@ -1005,7 +1140,6 @@ mod tests {
             .start(
                 key.clone(),
                 format!("sh {}", script.display()),
-                3000,
                 events.clone(),
             )
             .unwrap();
@@ -1014,11 +1148,11 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .find(|s| !s.running)
+            .find(|s| s.phase == ServerPhase::Stopped)
             .unwrap()
             .generation;
         state
-            .start(key.clone(), "sleep 30".into(), 3000, events.clone())
+            .start(key.clone(), "sleep 30".into(), events.clone())
             .unwrap();
         let generation = state.snapshot(&key.workspace).servers[0].generation;
         assert_ne!(generation, old_generation);
@@ -1034,7 +1168,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|event| !event.running && event.generation == old_generation)
+                .any(|event| event.phase == ServerPhase::Stopped && event.generation == old_generation)
         );
     }
 
@@ -1051,7 +1185,6 @@ mod tests {
             .start(
                 key.clone(),
                 format!("sh {}", script.display()),
-                3000,
                 events,
             )
             .unwrap();
