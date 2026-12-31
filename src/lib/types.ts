@@ -230,7 +230,14 @@ export interface MemoryNote {
 // Craft Anything RE engine
 export interface CraftRuntimeSnapshot {
   active_tool_count: number;
+  active_tools: CraftActiveTool[];
   capturing: boolean;
+}
+
+export interface CraftActiveTool {
+  id: string;
+  tool: string;
+  stoppable: boolean;
 }
 
 export interface CraftInfo {
@@ -253,7 +260,8 @@ export interface CraftStatusEvent {
 
 // Preview capture via craft-anything MCP session
 export interface PreviewCaptureEvent {
-  stage: 'running' | 'done' | 'error';
+  request_id: string;
+  stage: 'running' | 'done' | 'error' | 'cancelled';
   message: string;
   directory: string | null;
   workspace: string;

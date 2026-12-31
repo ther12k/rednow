@@ -325,8 +325,11 @@ export const api = {
     listen('craft:status', (event) => callback(event.payload as CraftStatusEvent)),
 
   // Preview capture (craft-anything MCP session)
-  previewCapture: (url: string, workspace: string): Promise<void> =>
-    invoke('preview_capture', { url, workspace }),
+  previewCapture: (requestId: string, url: string, workspace: string): Promise<void> =>
+    invoke('preview_capture', { requestId, url, workspace }),
+
+  cancelPreviewCapture: (requestId: string): Promise<void> =>
+    invoke('cancel_preview_capture', { requestId }),
 
   onPreviewCapture: (callback: (payload: PreviewCaptureEvent) => void): Promise<UnlistenFn> =>
     listen('preview:capture', (event) => callback(event.payload as PreviewCaptureEvent)),

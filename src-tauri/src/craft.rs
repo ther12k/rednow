@@ -165,7 +165,7 @@ pub fn craft_mcp_config_cancellable(workspace: &str, cancel: &AtomicBool) -> Opt
         }
         let cli = craft_cli_path()?;
         let root = workspace_root(workspace).ok()?;
-        let guard = state.reserve_capture().ok()?;
+        let guard = state.reserve_capture(None).ok()?;
         let project = prepare_craft_project_with(
             &root,
             || cancel.load(Ordering::SeqCst) || guard.cancelled(),
@@ -315,6 +315,8 @@ struct ToolRun {
 
 struct CaptureRun {
     token: RunToken,
+    request_id: Option<String>,
+    cancel: Arc<AtomicBool>,
     child: Option<Child>,
     finished: bool,
 }
@@ -322,14 +324,31 @@ struct CaptureRun {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct CraftRuntimeSnapshot {
     pub active_tool_count: usize,
+    pub active_tools: Vec<CraftActiveTool>,
     pub capturing: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct CraftActiveTool {
+    id: String,
+    tool: String,
+    stoppable: bool,
 }
 
 impl CraftState {
     fn snapshot(&self) -> CraftRuntimeSnapshot {
         let runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active_tools: Vec<_> = runtime.tools.iter().filter_map(|(id, run)| {
+            run.child.as_ref().map(|_| CraftActiveTool {
+                id: id.clone(),
+                tool: run.tool.clone(),
+                stoppable: !run.terminating && run.exited_at.is_none(),
+            })
+        }).collect();
+        active_tools.sort_by(|a, b| a.id.cmp(&b.id));
         CraftRuntimeSnapshot {
             active_tool_count: runtime.tools.len(),
+            active_tools,
             capturing: runtime.capture.is_some(),
         }
     }
@@ -366,7 +385,7 @@ impl CraftState {
         })
     }
 
-    fn reserve_capture(&self) -> Result<CaptureGuard, String> {
+    fn reserve_capture(&self, request_id: Option<String>) -> Result<CaptureGuard, String> {
         let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if runtime.shutting_down {
             return Err("Craft is shutting down".to_string());
@@ -378,8 +397,11 @@ impl CraftState {
             return Err("A capture is already running — wait for it to finish".to_string());
         }
         let token = Arc::new(());
+        let cancel = Arc::new(AtomicBool::new(false));
         runtime.capture = Some(CaptureRun {
             token: token.clone(),
+            request_id,
+            cancel: cancel.clone(),
             child: None,
             finished: false,
         });
@@ -395,7 +417,21 @@ impl CraftState {
         Ok(CaptureGuard {
             state: self.clone(),
             token,
+            cancel,
         })
+    }
+
+    fn cancel_capture(&self, request_id: &str) -> Result<(), String> {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let capture = runtime.capture.as_mut()
+            .filter(|run| !run.finished && run.request_id.as_deref() == Some(request_id))
+            .ok_or("This preview capture is no longer active")?;
+        capture.cancel.store(true, Ordering::SeqCst);
+        // Also interrupt an MCP pipe write if the child has stopped reading.
+        if let Some(child) = capture.child.as_mut() {
+            let _ = child.kill();
+        }
+        Ok(())
     }
 
     fn stop_tool(&self, id: &str) -> Result<(), String> {
@@ -520,6 +556,7 @@ impl Drop for ToolReservation {
 struct CaptureGuard {
     state: CraftState,
     token: RunToken,
+    cancel: Arc<AtomicBool>,
 }
 
 struct ChildPipes {
@@ -531,7 +568,7 @@ struct ChildPipes {
 impl CaptureGuard {
     fn cancelled(&self) -> bool {
         let runtime = self.state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        runtime.shutting_down
+        self.cancel.load(Ordering::SeqCst) || runtime.shutting_down
             || !runtime.capture.as_ref().is_some_and(|capture| {
                 Arc::ptr_eq(&capture.token, &self.token) && !capture.finished
             })
@@ -599,7 +636,7 @@ impl CaptureGuard {
         let capture = runtime
             .capture
             .as_mut()
-            .filter(|capture| Arc::ptr_eq(&capture.token, &self.token) && !capture.finished)
+            .filter(|capture| Arc::ptr_eq(&capture.token, &self.token) && !capture.finished && !self.cancel.load(Ordering::SeqCst))
             .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Capture was cancelled"))?;
         if capture.child.is_some() {
             return Err(io::Error::new(
@@ -1077,7 +1114,7 @@ pub fn craft_tool_run(
         .map_err(|error| format!("Failed to run craft-anything-cli {}: {}", subcommand, error))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn craft_tool_stop(state: tauri::State<CraftState>, id: String) -> Result<(), String> {
     state.stop_tool(&id)
 }
@@ -1105,6 +1142,7 @@ pub fn craft_list_commands() -> Result<Vec<String>, String> {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PreviewCaptureEvent {
+    pub request_id: String,
     pub stage: String, // "running" | "done" | "error"
     pub message: String,
     pub directory: Option<String>,
@@ -1120,18 +1158,74 @@ pub struct PreviewCaptureEvent {
 pub fn preview_capture(
     app: AppHandle,
     state: tauri::State<CraftState>,
+    request_id: String,
     url: String,
     workspace: String,
 ) -> Result<(), String> {
-    let capture_guard = state.reserve_capture()?;
+    let capture_guard = state.reserve_capture(Some(request_id.clone()))?;
+    thread::Builder::new()
+        .name("rednow-preview-capture".to_string())
+        .spawn(move || {
+            let events = capture_guard.state.events.clone();
+            let send = |stage: &str, message: String, directory: Option<String>| {
+                let event = PreviewCaptureEvent {
+                    request_id: request_id.clone(),
+                    stage: stage.to_string(),
+                    message,
+                    directory,
+                    workspace: workspace.clone(),
+                };
+                let app = app.clone();
+                move || { let _ = app.emit("preview:capture", event); }
+            };
+            let terminal = std::cell::RefCell::new(None);
+            let emit = |guard: &CaptureGuard, stage: &str, message: String, directory: Option<String>| {
+                if stage == "running" {
+                    guard.emit_if_active(send(stage, message, directory));
+                } else {
+                    terminal.replace(Some((stage == "done", message, directory)));
+                }
+            };
+            emit(&capture_guard, "running", "Preparing Craft project...".into(), None);
+            let result = prepare_preview_capture(&capture_guard, &workspace);
+            match result {
+                Ok((command, out_dir)) => {
+                    emit(&capture_guard, "running", "Opening page in Craft...".into(), None);
+                    run_capture_session(&capture_guard, command, emit, url, out_dir);
+                }
+                Err(error) => { terminal.replace(Some((false, error, None))); }
+            }
+            capture_guard.stop_and_reap();
+            let cancelled = capture_guard.cancel.load(Ordering::SeqCst);
+            let (done, message, directory) = terminal.into_inner()
+                .unwrap_or_else(|| (false, "Capture stopped before producing a result".into(), None));
+            let notify = if cancelled {
+                send("cancelled", "Capture cancelled.".into(), None)
+            } else {
+                send(if done { "done" } else { "error" }, message, directory)
+            };
+            if let Some(events) = events {
+                events.enqueue(false, notify);
+            }
+        })
+        .map_err(|e| format!("Failed to start capture worker: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_preview_capture(state: tauri::State<CraftState>, request_id: String) -> Result<(), String> {
+    state.cancel_capture(&request_id)
+}
+
+fn prepare_preview_capture(capture_guard: &CaptureGuard, workspace: &str) -> Result<(Command, String), String> {
     let cli = craft_cli_path().ok_or_else(|| "craft-anything-cli is not installed".to_string())?;
-    let root = workspace_root(&workspace)
+    let root = workspace_root(workspace)
         .map_err(|e| format!("Workspace path cannot be resolved: {e}"))?;
     // Project initialization is also a supervised capture child.
     let project_dir = prepare_craft_project_with(
         &root,
         || capture_guard.cancelled(),
-        |project| initialize_project_managed(&capture_guard, &cli, project, || false),
+        |project| initialize_project_managed(capture_guard, &cli, project, || false),
     )
     .map_err(|e| format!("Failed to prepare Craft project: {e}"))?;
 
@@ -1145,35 +1239,7 @@ pub fn preview_capture(
             .as_nanos()
             .to_string(),
     );
-    let out_dir_str = out_dir.to_string_lossy().to_string();
-
-    let emit =
-        move |guard: &CaptureGuard, stage: &str, message: String, directory: Option<String>| {
-            let event = PreviewCaptureEvent {
-                stage: stage.to_string(),
-                message,
-                directory,
-                workspace: workspace.clone(),
-            };
-            let app = app.clone();
-            guard.emit_if_active(move || {
-                let _ = app.emit("preview:capture", event);
-            });
-        };
-    emit(
-        &capture_guard,
-        "running",
-        format!("Opening {} in a capture session…", url),
-        None,
-    );
-
-    let command = capture_mcp_command(&cli, &project_dir);
-    thread::Builder::new()
-        .name("rednow-preview-capture".to_string())
-        .spawn(move || run_capture_session(capture_guard, command, emit, url, out_dir_str))
-        .map_err(|e| format!("Failed to start capture worker: {}", e))?;
-
-    Ok(())
+    Ok((capture_mcp_command(&cli, &project_dir), out_dir.to_string_lossy().into_owned()))
 }
 
 fn capture_mcp_command(cli: &str, project: &Path) -> Command {
@@ -1197,7 +1263,7 @@ fn capture_mcp_command(cli: &str, project: &Path) -> Command {
 }
 
 fn run_capture_session(
-    guard: CaptureGuard,
+    guard: &CaptureGuard,
     mut command: Command,
     emit: impl Fn(&CaptureGuard, &str, String, Option<String>),
     url: String,
@@ -1569,7 +1635,7 @@ mod capture_tests {
     #[test]
     fn capture_guard_releases_reservation_without_a_child() {
         let state = CraftState::default();
-        let guard = state.reserve_capture().unwrap();
+        let guard = state.reserve_capture(None).unwrap();
         assert!(state.snapshot().capturing);
         drop(guard);
         assert!(!state.snapshot().capturing);
@@ -1694,6 +1760,9 @@ mod capture_tests {
         let finished = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(stale_returned);
         assert_eq!(snapshot.active_tool_count, 1);
+        assert_eq!(snapshot.active_tools, vec![CraftActiveTool {
+            id: "reused".into(), tool: "new".into(), stoppable: true,
+        }]);
         assert!(unexpected.is_none());
         assert!(!finished.running);
         assert_eq!(finished.tool, "new");
@@ -1705,11 +1774,12 @@ mod capture_tests {
     fn shutdown_cancels_pending_starts_and_never_spawns_them_later() {
         let state = CraftState::default();
         let mut tool = state.reserve_tool("pending").unwrap();
-        let capture = state.reserve_capture().unwrap();
+        let capture = state.reserve_capture(None).unwrap();
         assert_eq!(
             state.snapshot(),
             CraftRuntimeSnapshot {
                 active_tool_count: 1,
+                active_tools: vec![],
                 capturing: true
             }
         );
@@ -1719,6 +1789,7 @@ mod capture_tests {
             state.snapshot(),
             CraftRuntimeSnapshot {
                 active_tool_count: 0,
+                active_tools: vec![],
                 capturing: false
             }
         );
@@ -1734,7 +1805,7 @@ mod capture_tests {
         );
         assert!(capture.spawn(&mut fixture_command("sleep")).is_err());
         assert!(state.reserve_tool("later").is_err());
-        assert!(state.reserve_capture().is_err());
+        assert!(state.reserve_capture(None).is_err());
     }
 
     #[test]
@@ -1746,7 +1817,7 @@ mod capture_tests {
             .start(&mut fixture_command("sleep"), "tool".into(), status, logs)
             .unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().running);
-        let capture = state.reserve_capture().unwrap();
+        let capture = state.reserve_capture(None).unwrap();
         let _pipes = capture.spawn(&mut fixture_command("sleep")).unwrap();
         let capture_pid = state
             .runtime
@@ -1766,6 +1837,7 @@ mod capture_tests {
             state.snapshot(),
             CraftRuntimeSnapshot {
                 active_tool_count: 0,
+                active_tools: vec![],
                 capturing: false
             }
         );
@@ -1778,7 +1850,7 @@ mod capture_tests {
     #[test]
     fn capture_supervisor_reaps_natural_exit_without_worker_polling() {
         let state = CraftState::default();
-        let capture = state.reserve_capture().unwrap();
+        let capture = state.reserve_capture(None).unwrap();
         let _pipes = capture.spawn(&mut fixture_command("exit")).unwrap();
         let pid = state
             .runtime
@@ -1803,16 +1875,12 @@ mod capture_tests {
     #[test]
     fn project_initializer_cancellation_kills_and_reaps_the_child() {
         let state = CraftState::default();
-        let guard = state.reserve_capture().unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
+        let guard = state.reserve_capture(Some("requested".into())).unwrap();
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut command = fixture_command("sleep");
             let result =
-                initialize_project_command_managed(&guard, &mut command, Path::new("."), || {
-                    worker_cancel.load(Ordering::SeqCst)
-                });
+                initialize_project_command_managed(&guard, &mut command, Path::new("."), || false);
             drop(guard);
             let _ = tx.send(result.map_err(|error| error.kind()));
         });
@@ -1828,7 +1896,8 @@ mod capture_tests {
                 .map(Child::id);
             pid.is_some()
         });
-        cancel.store(true, Ordering::SeqCst);
+        assert!(state.cancel_capture("different").is_err());
+        state.cancel_capture("requested").unwrap();
         let result = rx.recv_timeout(Duration::from_secs(5));
         state.shutdown();
         worker.join().unwrap();
@@ -1885,7 +1954,7 @@ mod capture_tests {
 
         for mode in ["mcp", "mcp-error"] {
             let state = CraftState::default();
-            let guard = state.reserve_capture().unwrap();
+            let guard = state.reserve_capture(None).unwrap();
             let mut command = fixture_command(mode);
             command.stdin(Stdio::piped());
             let (tx, rx) = mpsc::channel();
@@ -1900,7 +1969,7 @@ mod capture_tests {
                 });
             };
             run_capture_session(
-                guard,
+                &guard,
                 command,
                 emit,
                 "https://example.invalid/".into(),
@@ -1939,7 +2008,7 @@ mod capture_tests {
     #[test]
     fn shutdown_interrupts_a_capture_waiting_for_mcp_response() {
         let state = CraftState::default();
-        let guard = state.reserve_capture().unwrap();
+        let guard = state.reserve_capture(None).unwrap();
         let mut command = fixture_command("mcp-hang");
         command.stdin(Stdio::piped());
         let (tx, rx) = mpsc::channel();
@@ -1956,7 +2025,7 @@ mod capture_tests {
                 });
             };
             run_capture_session(
-                guard,
+                &guard,
                 command,
                 emit,
                 "https://example.invalid/".into(),
@@ -1990,7 +2059,7 @@ mod capture_tests {
     #[test]
     fn shutdown_does_not_wait_for_a_blocked_event_listener() {
         let state = CraftState::default();
-        let capture = state.reserve_capture().unwrap();
+        let capture = state.reserve_capture(None).unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         capture.emit_if_active(move || {

@@ -389,24 +389,29 @@
         const targetWorkspace = workspacePath;
         const targetUrl = currentUrl;
         if (!targetUrl || !targetWorkspace || captureState.requestWorkspace) return;
+        const requestId = crypto.randomUUID();
+        captureState.requestId = requestId;
         captureState.requestWorkspace = targetWorkspace;
         captureState.lastEvent = {
+          request_id: requestId,
           stage: 'running',
           message: 'Starting capture…',
           directory: null,
           workspace: targetWorkspace,
         };
-        api.previewCapture(targetUrl, targetWorkspace).catch((e) => {
-          if (captureState.requestWorkspace !== targetWorkspace) return;
+        api.previewCapture(requestId, targetUrl, targetWorkspace).then(() => {
+          if (captureState.requestId === requestId) captureState.accepted = true;
+        }).catch((e) => {
+          if (captureState.requestId !== requestId) return;
           captureState.requestWorkspace = null;
-          if (workspacePath === targetWorkspace) {
-            captureState.lastEvent = {
-              stage: 'error',
-              message: String(e),
-              directory: null,
-              workspace: targetWorkspace,
-            };
-          }
+          captureState.requestId = null;
+          captureState.lastEvent = {
+            request_id: requestId,
+            stage: 'error',
+            message: String(e),
+            directory: null,
+            workspace: targetWorkspace,
+          };
         });
       }}
       disabled={!currentUrl || !workspacePath || captureState.requestWorkspace !== null}
@@ -421,9 +426,25 @@
     {@const status = captureState.lastEvent}
     <div class="capture-status" class:error={status.stage === 'error'}>
       <span class="capture-msg">
-        {status.stage === 'running' ? '⏳ ' : status.stage === 'done' ? '✅ ' : '⚠️ '}
-        {status.message}
+        {captureState.cancelError ?? status.message}
       </span>
+      {#if status.stage === 'running'}
+        <button class="btn-reveal" disabled={!captureState.accepted || captureState.cancelling}
+          onclick={async () => {
+            const id = captureState.requestId;
+            if (!id) return;
+            captureState.cancelling = true;
+            captureState.cancelError = null;
+            try {
+              await api.cancelPreviewCapture(id);
+            } catch (error) {
+              if (captureState.requestId !== id) return;
+              captureState.cancelling = false;
+              captureState.cancelError = `Could not cancel capture: ${error}`;
+            }
+          }}
+        >{captureState.cancelling ? 'Cancelling...' : 'Cancel'}</button>
+      {/if}
       {#if status.directory}
         {#if completedCapture}
           <button

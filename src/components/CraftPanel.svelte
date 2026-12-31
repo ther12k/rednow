@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../lib/api';
-  import type { CraftInfo, CraftStatusEvent } from '../lib/types';
+  import type { CraftActiveTool, CraftInfo } from '../lib/types';
 
   let {
     workspacePath = '',
@@ -27,63 +28,93 @@
   let customArgs = $state('');
 
   let logs = $state<string[]>([]);
-  let runningTools = $state<Record<string, string>>({});
+  let runningTools = $state<CraftActiveTool[]>([]);
+  const stopping = new SvelteSet<string>();
+  let statusError = $state('');
   let logContainer: HTMLDivElement;
-  let runSeq = 0;
-
-  let unlistenLog: (() => void) | null = null;
-  let unlistenStatus: (() => void) | null = null;
+  let disposed = false;
+  let snapshotVersion = 0;
 
   async function refreshInfo() {
     isChecking = true;
     try {
       craftInfo = await api.detectCraftAnything();
+    } catch (error) {
+      statusError = `Could not detect Craft: ${error}`;
     } finally {
       isChecking = false;
     }
   }
 
-  onMount(async () => {
-    refreshInfo();
+  async function refreshRuns() {
+    const version = ++snapshotVersion;
+    try {
+      const snapshot = await api.getCraftRuntimeSnapshot();
+      if (!disposed && version === snapshotVersion) runningTools = snapshot.active_tools;
+    } catch (error) {
+      if (!disposed && version === snapshotVersion) statusError = `Could not load active runs: ${error}`;
+    }
+  }
 
-    unlistenLog = await api.onCraftLog((payload) => {
+  onMount(() => {
+    const unlisten: (() => void)[] = [];
+    function track(subscription: Promise<() => void>) {
+      return subscription.then((stop) => {
+        if (disposed) stop();
+        else unlisten.push(stop);
+      });
+    }
+    void refreshInfo();
+    const log = track(api.onCraftLog((payload) => {
       logs.push(`[${payload.id}] ${payload.line}`);
       if (logs.length > 800) logs.shift();
       setTimeout(() => {
         if (logContainer) logContainer.scrollTop = logContainer.scrollHeight;
       }, 10);
-    });
+    }));
 
-    unlistenStatus = await api.onCraftStatus((payload) => {
-      if (payload.running) {
-        runningTools[payload.id] = payload.tool;
-      } else {
-        delete runningTools[payload.id];
+    const status = track(api.onCraftStatus((payload) => {
+      if (!payload.running) {
         logs.push(
           `[${payload.id}] ${payload.tool} finished (exit ${payload.exit_code ?? 'killed'})`
         );
       }
+      void refreshRuns();
+    }));
+    void Promise.allSettled([log, status]).then(() => {
+      if (!disposed) void refreshRuns();
     });
+    const poll = setInterval(() => void refreshRuns(), 1000);
+    return () => {
+      disposed = true;
+      clearInterval(poll);
+      for (const stop of unlisten) stop();
+    };
   });
 
-  onDestroy(() => {
-    if (unlistenLog) unlistenLog();
-    if (unlistenStatus) unlistenStatus();
-  });
-
-  function nextRunId() {
-    runSeq += 1;
-    return `craft-${Date.now()}-${runSeq}`;
+  async function stopTool(id: string) {
+    stopping.add(id);
+    statusError = '';
+    try {
+      await api.craftToolStop(id);
+    } catch (error) {
+      statusError = `Could not stop Craft tool: ${error}`;
+    } finally {
+      if (!disposed) await refreshRuns();
+      stopping.delete(id);
+    }
   }
 
   async function runTool(tool: string, args: string[]) {
     if (!craftInfo?.installed) return;
-    const id = nextRunId();
+    const id = `craft-${crypto.randomUUID()}`;
     logs.push(`>>> ${tool} ${args.join(' ')}`);
     try {
       await api.craftToolRun(id, workspacePath, tool, args);
     } catch (e) {
       logs.push(`>>> Error: ${e}`);
+    } finally {
+      if (!disposed) void refreshRuns();
     }
   }
 
@@ -196,17 +227,20 @@
       </div>
     </div>
 
-    <!-- Active runs -->
-    {#if Object.keys(runningTools).length > 0}
-      <div class="active-runs">
-        {#each Object.entries(runningTools) as [id, tool]}
-          <div class="run-chip">
-            <span class="pulse">●</span> {tool}
-            <button class="btn-stop" onclick={() => api.craftToolStop(id).catch(() => {})}>⏹</button>
-          </div>
-        {/each}
-      </div>
-    {/if}
+  {/if}
+  {#if statusError}
+    <div role="alert" class="log-line">{statusError}</div>
+  {/if}
+  {#if runningTools.length}
+    <div class="active-runs">
+      {#each runningTools as run (run.id)}
+        <div class="run-chip">
+          <span class="pulse">●</span> {run.tool}
+          <button class="btn-stop" title="Stop {run.tool}" aria-label="Stop {run.tool}"
+            disabled={!run.stoppable || stopping.has(run.id)} onclick={() => stopTool(run.id)}>⏹</button>
+        </div>
+      {/each}
+    </div>
   {/if}
 
   <!-- Logs -->
