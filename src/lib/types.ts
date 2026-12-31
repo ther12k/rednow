@@ -138,6 +138,12 @@ export interface PtyExitEvent {
   exit_code: number;
 }
 
+export interface PtyWriteErrorEvent {
+  id: string;
+  generation: number;
+  message: string;
+}
+
 export interface AgentProviderInfo {
   name: string;
   installed: boolean;

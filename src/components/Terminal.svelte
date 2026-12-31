@@ -24,6 +24,7 @@
   let resizeObserver: ResizeObserver | null = null;
   let unlistenOutput: (() => void) | null = null;
   let unlistenExit: (() => void) | null = null;
+  let unlistenWriteError: (() => void) | null = null;
   let disposed = false;
   let mountedId = '';
   let mountedCwd = '';
@@ -221,8 +222,10 @@
     subscribing = true;
     unlistenOutput?.();
     unlistenExit?.();
+    unlistenWriteError?.();
     unlistenOutput = null;
     unlistenExit = null;
+    unlistenWriteError = null;
     listenersReady = false;
     try {
       const stopOutput = await api.onPtyOutput(receiveOutput);
@@ -231,6 +234,11 @@
       const stopExit = await api.onPtyExit(receiveExit);
       if (disposed) { stopExit(); return; }
       unlistenExit = stopExit;
+      const stopWriteError = await api.onPtyWriteError(({ id, generation, message }) => {
+        if (!disposed && id === mountedId && generation === activeGeneration) showError(message);
+      });
+      if (disposed) { stopWriteError(); return; }
+      unlistenWriteError = stopWriteError;
       listenersReady = true;
       // Subscribe before querying to avoid losing output during reattachment.
       await connect();
@@ -297,7 +305,9 @@
     term.onData((data) => {
       const generation = activeGeneration;
       if (lifecycle === 'running' && generation !== null) {
-        void api.ptyWrite(mountedId, data, generation).catch(() => {});
+        void api.ptyWrite(mountedId, data, generation).catch((error) => {
+          if (!disposed && generation === activeGeneration) showError(String(error));
+        });
       }
     });
     resizeObserver = new ResizeObserver(() => {
@@ -321,6 +331,7 @@
       resizeObserver?.disconnect();
       unlistenOutput?.();
       unlistenExit?.();
+      unlistenWriteError?.();
       term?.dispose();
       term = null;
       // Hiding or remounting only detaches this view; the backend owns the PTY.

@@ -23,6 +23,7 @@ import type {
   PtySnapshot,
   PtyOutputEvent,
   PtyExitEvent,
+  PtyWriteErrorEvent,
   AgentProviderInfo,
   AgentModelInfo,
   AgentApprovalRequest,
@@ -202,6 +203,9 @@ export const api = {
 
   onPtyExit: (callback: (payload: PtyExitEvent) => void): Promise<UnlistenFn> =>
     listen('pty:exit', (event) => callback(event.payload as PtyExitEvent)),
+
+  onPtyWriteError: (callback: (payload: PtyWriteErrorEvent) => void): Promise<UnlistenFn> =>
+    listen<PtyWriteErrorEvent>('pty:write-error', (event) => callback(event.payload)),
 
   // Agent Studio
   detectProviders: (): Promise<AgentProviderInfo[]> =>

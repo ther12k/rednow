@@ -3,19 +3,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const OUTPUT_BUFFER_CAP: usize = 256 * 1024;
+const INPUT_QUEUE_CAP: usize = 16;
+const INPUT_CHUNK_CAP: usize = 64 * 1024;
 const MONITOR_INTERVAL: Duration = Duration::from_millis(100);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input: PtyInput,
     child: Box<dyn PtyChild + Send + Sync>,
     cwd: Option<String>,
     generation: u64,
@@ -24,6 +27,82 @@ struct TerminalSession {
     output_bytes: usize,
     exited: Option<u32>,
     reader_done: Arc<AtomicBool>,
+}
+
+struct PtyInput {
+    sender: SyncSender<Box<str>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PtyInput {
+    fn spawn(
+        mut writer: impl Write + Send + 'static,
+        report_error: impl FnOnce(String) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel::<Box<str>>(INPUT_QUEUE_CAP);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        thread::Builder::new()
+            .name("pty-input".to_string())
+            .spawn(move || {
+                while let Ok(data) = receiver.recv() {
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = writer
+                        .write_all(data.as_bytes())
+                        .map_err(|e| format!("Failed to write to PTY: {e}"))
+                        .and_then(|()| {
+                            writer
+                                .flush()
+                                .map_err(|e| format!("Failed to flush PTY: {e}"))
+                        });
+                    if let Err(error) = result {
+                        // A partial write may have reached the shell. Discard
+                        // the rest rather than continuing a damaged stream.
+                        drop(receiver);
+                        if !worker_cancelled.load(Ordering::Acquire) {
+                            report_error(format!("{error}. Queued input was discarded."));
+                        }
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self { sender, cancelled })
+    }
+
+    fn enqueue(&self, data: String) -> Result<(), String> {
+        if data.len() > INPUT_CHUNK_CAP {
+            return Err(format!(
+                "Terminal input exceeds {INPUT_CHUNK_CAP} bytes; send a smaller chunk"
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.sender
+            .try_send(data.into_boxed_str())
+            .map_err(|e| match e {
+                TrySendError::Full(_) => {
+                    "Terminal input queue is full; input was not sent".to_string()
+                }
+                TrySendError::Disconnected(_) => {
+                    "Terminal input worker stopped; input was not sent".to_string()
+                }
+            })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for PtyInput {
+    fn drop(&mut self) {
+        // Dropping the sender wakes an idle worker. Never join a worker that
+        // might still be blocked in the OS, including during kill/shutdown.
+        self.cancel();
+    }
 }
 
 #[derive(Default)]
@@ -55,6 +134,13 @@ pub struct TerminalExitEvent {
 }
 
 #[derive(Debug, Serialize, Clone)]
+struct TerminalWriteErrorEvent {
+    id: String,
+    generation: u64,
+    message: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct TerminalSnapshot {
     pub id: String,
     pub cwd: Option<String>,
@@ -67,17 +153,23 @@ pub struct TerminalSnapshot {
 struct TerminalEvents {
     output: Arc<dyn Fn(TerminalOutputEvent) + Send + Sync>,
     exit: Arc<dyn Fn(TerminalExitEvent) + Send + Sync>,
+    write_error: Arc<dyn Fn(TerminalWriteErrorEvent) + Send + Sync>,
 }
 
 impl TerminalEvents {
     fn for_app(app: AppHandle) -> Self {
         let output_app = app.clone();
+        let exit_app = app.clone();
         Self {
             output: Arc::new(move |event| {
                 let _ = output_app.emit("pty:output", event);
             }),
             exit: Arc::new(move |event| {
-                let _ = app.emit("pty:exit", event);
+                let _ = exit_app.emit("pty:exit", event);
+            }),
+            write_error: Arc::new(move |event| {
+                log::warn!("{}", event.message);
+                let _ = app.emit("pty:write-error", event);
             }),
         }
     }
@@ -327,19 +419,29 @@ impl TerminalState {
                 .master
                 .take_writer()
                 .map_err(|e| format!("Failed to take writer: {e}"))?;
+            let generation = registry.next_generation.wrapping_add(1);
+            let input_id = id.clone();
+            let write_error = events.write_error.clone();
+            let input = PtyInput::spawn(writer, move |message| {
+                write_error(TerminalWriteErrorEvent {
+                    id: input_id,
+                    generation,
+                    message,
+                });
+            })
+            .map_err(|e| format!("Failed to start PTY input worker: {e}"))?;
             let child = pair
                 .slave
                 .spawn_command(cmd)
                 .map_err(|e| format!("Failed to spawn shell: {e}"))?;
             drop(pair.slave);
-            registry.next_generation = registry.next_generation.wrapping_add(1);
-            let generation = registry.next_generation;
+            registry.next_generation = generation;
             let reader_done = Arc::new(AtomicBool::new(false));
             registry.sessions.insert(
                 id.clone(),
                 TerminalSession {
                     master: pair.master,
-                    writer: Arc::new(Mutex::new(writer)),
+                    input,
                     child,
                     cwd,
                     generation,
@@ -382,6 +484,7 @@ impl TerminalState {
                         log::warn!("Terminal shell exited; {error}");
                     }
                     session.exited = Some(exit_code);
+                    session.input.cancel();
                     let reader_done = session.reader_done.clone();
                     drop(registry);
                     // Drain output already written by the shell before announcing
@@ -457,25 +560,16 @@ impl TerminalState {
         Ok(())
     }
 
-    fn write(&self, id: &str, generation: u64, data: &str) -> Result<(), String> {
-        // A terminal can stop reading indefinitely. Never hold the registry
-        // lock during a potentially blocking write, so kill/shutdown can run.
-        let writer = {
-            let registry = self.registry.lock().unwrap();
-            registry
-                .sessions
-                .get(id)
-                .filter(|session| session.exited.is_none() && session.generation == generation)
-                .map(|session| session.writer.clone())
-                .ok_or_else(|| "PTY session not found or has been replaced".to_string())?
-        };
-        let mut writer = writer.lock().unwrap();
-        writer
-            .write_all(data.as_bytes())
-            .map_err(|e| format!("Failed to write to PTY: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed to flush PTY: {e}"))
+    fn write(&self, id: &str, generation: u64, data: String) -> Result<(), String> {
+        // Validate and enqueue under the same lock so accepted writes target
+        // only this generation and are consumed in FIFO order.
+        let registry = self.registry.lock().unwrap();
+        let session = registry
+            .sessions
+            .get(id)
+            .filter(|session| session.exited.is_none() && session.generation == generation)
+            .ok_or_else(|| "PTY session not found or has been replaced".to_string())?;
+        session.input.enqueue(data)
     }
 
     fn kill(&self, id: &str, generation: u64, events: &TerminalEvents) -> Result<(), String> {
@@ -559,7 +653,7 @@ pub fn pty_write(
     data: String,
     generation: u64,
 ) -> Result<(), String> {
-    state.write(&id, generation, &data)
+    state.write(&id, generation, data)
 }
 
 #[tauri::command]
@@ -637,6 +731,7 @@ mod tests {
             TerminalEvents {
                 output: Arc::new(move |event| output_capture.lock().unwrap().push(event)),
                 exit: Arc::new(move |event| exit_capture.lock().unwrap().push(event)),
+                write_error: Arc::new(|_| {}),
             },
             output,
             exits,
@@ -655,6 +750,110 @@ mod tests {
         while !condition() {
             assert!(Instant::now() < deadline, "condition timed out");
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn input_queue_rejects_overflow_without_waiting_and_keeps_fifo_order() {
+        struct GatedWriter {
+            observed: mpsc::Sender<String>,
+            release: Option<mpsc::Receiver<()>>,
+        }
+
+        impl Write for GatedWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.observed
+                    .send(String::from_utf8_lossy(data).into_owned())
+                    .unwrap();
+                if let Some(release) = self.release.take() {
+                    release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (observed, writes) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let input = PtyInput::spawn(
+            GatedWriter {
+                observed,
+                release: Some(gate),
+            },
+            |error| panic!("{error}"),
+        )
+        .unwrap();
+        assert!(
+            input
+                .enqueue("x".repeat(INPUT_CHUNK_CAP + 1))
+                .unwrap_err()
+                .contains("exceeds")
+        );
+        input.enqueue("first".into()).unwrap();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(writes.recv_timeout(timeout).unwrap(), "first");
+        for i in 0..INPUT_QUEUE_CAP {
+            input.enqueue(i.to_string()).unwrap();
+        }
+        assert!(
+            input
+                .enqueue("overflow".into())
+                .unwrap_err()
+                .contains("queue is full")
+        );
+        release.send(()).unwrap();
+        input.enqueue(String::new()).unwrap();
+        for i in 0..INPUT_QUEUE_CAP {
+            assert_eq!(writes.recv_timeout(timeout).unwrap(), i.to_string());
+        }
+        drop(input);
+        assert_eq!(
+            writes.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn input_worker_reports_write_and_flush_errors_then_rejects_more_input() {
+        struct BrokenWriter {
+            fail_on_flush: bool,
+        }
+
+        impl Write for BrokenWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.fail_on_flush {
+                    Ok(data.len())
+                } else {
+                    Err(std::io::Error::other("broken write"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("broken flush"))
+            }
+        }
+
+        for (fail_on_flush, phase) in [(false, "write"), (true, "flush")] {
+            let (report, errors) = mpsc::channel();
+            let input = PtyInput::spawn(BrokenWriter { fail_on_flush }, move |message| {
+                report.send(message).unwrap()
+            })
+            .unwrap();
+            input.enqueue("test".into()).unwrap();
+            let error = errors.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(error.contains(&format!("broken {phase}")));
+            assert!(error.contains("Queued input was discarded"));
+            assert!(
+                input
+                    .enqueue("again".into())
+                    .unwrap_err()
+                    .contains("worker stopped")
+            );
         }
     }
 
@@ -744,7 +943,11 @@ mod tests {
         assert!(state.kill("test", first.generation, &events).is_err());
         assert!(
             state
-                .write("test", first.generation, "must not reach replacement\n")
+                .write(
+                    "test",
+                    first.generation,
+                    "must not reach replacement\n".into()
+                )
                 .is_err()
         );
         assert_eq!(
@@ -763,7 +966,7 @@ mod tests {
 
     #[test]
     fn blocked_input_does_not_block_termination() {
-        let state = Arc::new(TerminalState::default());
+        let state = TerminalState::default();
         let (events, _, _) = events();
         state
             .spawn(
@@ -771,7 +974,7 @@ mod tests {
                 None,
                 80,
                 24,
-                shell("stty -echo; printf ready; sleep 30"),
+                shell("stty raw -echo; printf ready; sleep 30"),
                 events.clone(),
             )
             .unwrap();
@@ -781,18 +984,17 @@ mod tests {
                 .is_some_and(|snapshot| snapshot.output.contains("ready"))
         });
         let generation = state.snapshot("test").unwrap().generation;
-        let writer_state = state.clone();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let writer = thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let _ = writer_state.write("test", generation, &"x".repeat(4 * 1024 * 1024));
+        let chunk = "x".repeat(INPUT_CHUNK_CAP);
+        wait_until(|| match state.write("test", generation, chunk.clone()) {
+            Ok(()) => false,
+            Err(message) => {
+                assert!(message.contains("queue is full"), "{message}");
+                true
+            }
         });
-        started_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(100));
         let start = Instant::now();
         let result = state.kill("test", generation, &events);
         let elapsed = start.elapsed();
-        writer.join().unwrap();
         result.unwrap();
         assert!(
             elapsed < Duration::from_secs(3),
@@ -840,7 +1042,7 @@ mod tests {
             .write(
                 "test",
                 generation,
-                "sh -c 'sleep 2; printf orphan > marker'\n",
+                "sh -c 'sleep 2; printf orphan > marker'\n".into(),
             )
             .unwrap();
         wait_until(|| {
