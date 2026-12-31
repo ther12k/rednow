@@ -17,6 +17,7 @@ import type {
   DevServerConfig,
   DevServerLogEvent,
   DevServerStatusEvent,
+  DevServerSnapshot,
   PtySnapshot,
   PtyOutputEvent,
   PtyExitEvent,
@@ -153,11 +154,17 @@ export const api = {
   ): Promise<void> =>
     invoke('start_dev_server', { id, workspacePath, command, port }),
 
-  stopDevServer: (id: string): Promise<void> =>
-    invoke('stop_dev_server', { id }),
+  stopDevServer: (id: string, workspacePath: string, generation: number): Promise<void> =>
+    invoke('stop_dev_server', { id, workspacePath, generation }),
 
-  getDevServerLogs: (id: string): Promise<string[]> =>
-    invoke('get_dev_server_logs', { id }),
+  getDevServerLogs: (id: string, workspacePath: string): Promise<string[]> =>
+    invoke('get_dev_server_logs', { id, workspacePath }),
+
+  getDevServerSnapshot: (workspacePath: string): Promise<DevServerSnapshot> =>
+    invoke('get_dev_server_snapshot', { workspacePath }),
+
+  listDevServerSnapshots: (): Promise<DevServerSnapshot[]> =>
+    invoke('list_dev_server_snapshots'),
 
   openExternalUrl: (url: string): Promise<void> =>
     invoke('open_external_url', { url }),

@@ -34,6 +34,8 @@
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   let configRequestId = 0;
+  let serverSnapshotRequestId = 0;
+  let serverEventVersion = 0;
   let observedWorkspace = $state<string | null>(null);
   // WebKitGTK cannot reliably distinguish iframe-originated Tauri IPC from
   // the privileged app window. Keep arbitrary pages external on Linux.
@@ -109,6 +111,25 @@
     }
   }
 
+  async function loadServerStatus(path: string) {
+    const request = ++serverSnapshotRequestId;
+    const version = serverEventVersion;
+    if (!path) return;
+    try {
+      const snapshot = await api.getDevServerSnapshot(path);
+      if (disposed || request !== serverSnapshotRequestId || path !== workspacePath) return;
+      if (version !== serverEventVersion) {
+        void loadServerStatus(path);
+        return;
+      }
+      runningIds = new Set(snapshot.servers.map((server) => server.id));
+    } catch (error) {
+      if (!disposed && request === serverSnapshotRequestId) {
+        console.error('Failed to load dev server status:', error);
+      }
+    }
+  }
+
   function navigate(url: string, pushHistory = true) {
     const trimmed = url.trim();
     if (!trimmed) return;
@@ -162,14 +183,13 @@
     try {
       if (!(await retainListener(
         () => api.onDevServerStatus((payload) => {
-          if (disposed) return;
-          const next = new Set(runningIds);
-          if (payload.running) next.add(payload.id);
-          else next.delete(payload.id);
-          runningIds = next;
+          if (disposed || payload.workspace_path !== workspacePath) return;
+          serverEventVersion++;
+          void loadServerStatus(workspacePath);
         }),
         (unlisten) => (unlistenStatus = unlisten)
       ))) return;
+      void loadServerStatus(workspacePath);
 
       // Capture events are tracked app-wide (App.svelte) so closing this pane
       // mid-capture cannot orphan the result. Only mirror the artifact path
@@ -203,6 +223,7 @@
   onDestroy(() => {
     disposed = true;
     configRequestId++;
+    serverSnapshotRequestId++;
     clearReloadTimer();
     if (unlistenStatus) unlistenStatus();
     if (unlistenCapture) unlistenCapture();
@@ -228,7 +249,9 @@
           : '';
       mode = 'page';
       runningIds = new Set();
+      serverEventVersion++;
       void loadConfigs(path);
+      void loadServerStatus(path);
     }
 
     if (

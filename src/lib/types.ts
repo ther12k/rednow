@@ -89,13 +89,29 @@ export interface DevServerConfig {
   framework: string;
 }
 
+export interface DevServerInfo {
+  id: string;
+  command: string;
+  port: number;
+  generation: number;
+}
+
+export interface DevServerSnapshot {
+  workspace_path: string;
+  servers: DevServerInfo[];
+}
+
 export interface DevServerLogEvent {
   id: string;
+  workspace_path: string;
+  generation: number;
   line: string;
 }
 
 export interface DevServerStatusEvent {
   id: string;
+  workspace_path: string;
+  generation: number;
   running: boolean;
   port: number;
 }

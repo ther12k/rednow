@@ -75,6 +75,8 @@ pub fn run() {
             devserver::start_dev_server,
             devserver::stop_dev_server,
             devserver::get_dev_server_logs,
+            devserver::get_dev_server_snapshot,
+            devserver::list_dev_server_snapshots,
             devserver::open_external_url,
             // Terminal PTY commands
             terminal::pty_spawn,
