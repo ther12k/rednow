@@ -53,6 +53,8 @@ const { mount, unmount, flushSync } = await import('svelte');
 const { default: xterm } = await import('@xterm/xterm');
 const { default: TerminalPanel } = await import('../src/components/Terminal.svelte');
 const { default: PreviewPanel } = await import('../src/components/PreviewPanel.svelte');
+const { default: BleedPanel } = await import('../src/components/BleedPanel.svelte');
+const { bleedEnabled } = await import('../src/lib/bleed.ts');
 
 after(async () => {
   hooks.deregister();
@@ -95,6 +97,70 @@ function mountPanel(t, component, props, commands, gateListen) {
   });
   return target;
 }
+
+test('Bleed is hidden when the native host reports the default-off status', async (t) => {
+  const calls = [];
+  Object.defineProperty(globalThis, 'isTauri', { value: true, configurable: true });
+  mockIPC((command, args) => {
+    calls.push([command, args]);
+    return { kind: 'status', data: { enabled: false } };
+  });
+  t.after(() => { delete globalThis.isTauri; clearMocks(); });
+  assert.equal(await bleedEnabled(), false);
+  assert.deepEqual(calls, [['plugin:bleed|request', { request: { op: 'status' } }]]);
+});
+
+test('Bleed panel reviews edit and import separately, reopens, and preserves scratch on conflict and undo', async (t) => {
+  const calls = [];
+  const scratch = { text: '<!-- original -->', base: { hash: 'original', revision: 0 } };
+  const concurrent = { text: '<!-- concurrent edit -->', base: { hash: 'concurrent', revision: 1 } };
+  const snapshot = (design, buffer = scratch) => ({ kind: 'snapshot', data: { design, scratch: buffer } });
+  const initial = {
+    revision: 1, fill: '#126C7A', can_undo: false,
+    inspection: { png: 'data:image/png;base64,AA==', digest: 'initial' },
+  };
+  const edited = { ...initial, revision: 2, fill: '#E78536', inspection: null, can_undo: true };
+  const dst = mountPanel(t, BleedPanel, {}, {
+    'plugin:bleed|request': ({ request }) => {
+      calls.push(request);
+      switch (request.op) {
+        case 'snapshot': return snapshot(null);
+        case 'inspect': return snapshot(initial);
+        case 'prepare_edit': return { kind: 'edit', data: { review: 1, before: initial.fill, after: edited.fill } };
+        case 'apply_edit': return snapshot(edited);
+        case 'reopen': return snapshot({ ...edited, inspection: initial.inspection });
+        case 'review_import': return { kind: 'import', data: { review: 2, before: scratch, after: '<svg />' } };
+        case 'apply_import': return Promise.reject('Scratch changed after review. Refresh and review again.');
+        case 'undo': return snapshot({ ...initial, revision: 3, inspection: null }, concurrent);
+        default: assert.fail(`Unexpected request ${request.op}`);
+      }
+    },
+  });
+  const button = (text) => [...dst.querySelectorAll('button')].find((b) => b.textContent.trim() === text);
+  async function click(text) {
+    await waitFor(() => button(text) && !button(text).disabled);
+    flushSync(() => button(text).click());
+    await waitFor(() => !dst.querySelector('[role=status]')?.textContent.includes('Working'));
+  }
+  await waitFor(() => dst.querySelector('textarea'));
+  await click('Inspect synthetic card');
+  assert.ok(dst.querySelector('img'));
+  await click('Preview edit');
+  assert.equal(calls.at(-1).op, 'prepare_edit');
+  await click('Approve edit');
+  assert.deepEqual(calls.at(-1), { op: 'apply_edit', review: 1 });
+  assert.equal(button('Review import'), undefined);
+  await click('Reopen edit');
+  await click('Review import');
+  assert.equal(dst.querySelector('pre.before').textContent, scratch.text);
+  assert.equal(dst.querySelector('pre.after').textContent, '<svg />');
+  await click('Approve import');
+  assert.deepEqual(calls.at(-1), { op: 'apply_import', review: 2 });
+  assert.match(dst.querySelector('[role=alert]').textContent, /Scratch changed/);
+  assert.equal(dst.querySelector('textarea').value, scratch.text);
+  await click('Undo design edit');
+  assert.equal(dst.querySelector('textarea').value, concurrent.text);
+});
 
 const cwd = '/workspace';
 const id = `pty:${JSON.stringify([cwd, 'term-1'])}`;

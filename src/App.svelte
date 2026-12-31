@@ -12,6 +12,8 @@
   import DevServerPanel from './components/DevServerPanel.svelte';
   import FigmaPanel from './components/FigmaPanel.svelte';
   import CraftPanel from './components/CraftPanel.svelte';
+  import BleedPanel from './components/BleedPanel.svelte';
+  import { bleedEnabled, type ScratchDraft } from './lib/bleed';
   import PreviewPanel from './components/PreviewPanel.svelte';
   import { reviewComments } from './lib/reviewComments';
   import MemoryPanel from './components/MemoryPanel.svelte';
@@ -24,7 +26,10 @@
   let workspaceRequest = 0;
   let workspaceVersion = 0;
   let fileTree = $state<FileEntry[]>([]);
-  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory'>('files');
+  type SidebarTab = 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory' | 'bleed';
+  let activeTab = $state<SidebarTab>('files');
+  let showBleed = $state(false);
+  let bleedDraft = $state<ScratchDraft | null>(null);
 
   // Editor State
   interface OpenTab {
@@ -180,6 +185,10 @@
   onMount(() => {
     let disposed = false;
     let unlistenClose: (() => void) | undefined;
+
+    void bleedEnabled().then((enabled) => {
+      if (!disposed) showBleed = enabled;
+    }).catch(console.error);
 
     // Capture completion is app-scoped: closing the Preview pane mid-capture
     // must not lose the result.
@@ -442,12 +451,12 @@
     }
   }
 
-  function goToTab(tab: 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory') {
+  function goToTab(tab: SidebarTab) {
     activeTab = tab;
     showSidebar = true;
   }
 
-  const paletteCommands: PaletteCommand[] = [
+  const paletteCommands: PaletteCommand[] = $derived([
     { id: 'toggle-explorer', label: 'Toggle Explorer Sidebar', hint: 'View', action: () => (showSidebar = !showSidebar) },
     { id: 'toggle-terminal', label: 'Toggle Terminal', hint: 'View', action: () => (showTerminal = !showTerminal) },
     { id: 'toggle-agent', label: 'Toggle Agent Studio', hint: 'View', action: () => (showAgentStudio = !showAgentStudio) },
@@ -459,6 +468,7 @@
     { id: 'tab-figma', label: 'Go to Figma', hint: 'Sidebar', action: () => goToTab('figma') },
     { id: 'tab-craft', label: 'Go to RE Engine', hint: 'Sidebar', keywords: 'craft reverse engineer', action: () => goToTab('craft') },
     { id: 'tab-memory', label: 'Go to Workspace Memory', hint: 'Sidebar', keywords: 'notes remember agent context', action: () => goToTab('memory') },
+    ...(showBleed ? [{ id: 'tab-bleed', label: 'Go to Bleed', hint: 'Sidebar', keywords: 'synthetic design', action: () => goToTab('bleed') }] : []),
     { id: 'save-file', label: 'Save Active File', hint: 'Ctrl+S', action: saveActiveFile },
     { id: 'refresh-workspace', label: 'Refresh Workspace', action: () => loadWorkspace(workspacePath) },
     {
@@ -467,7 +477,7 @@
       hint: 'System',
       action: () => api.revealInFileManager(workspacePath).catch(console.error),
     },
-  ];
+  ]);
 
   function handleGlobalKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -583,7 +593,7 @@
     <!-- Left Sidebar: Explorer, Git, Worktrees, DevServers -->
     {#if showSidebar}
       <aside class="sidebar">
-        <div class="sidebar-tabs">
+        <div class="sidebar-tabs" class:with-bleed={showBleed}>
           <button
             class="tab-btn"
             class:active={activeTab === 'files'}
@@ -640,6 +650,11 @@
           >
             Memory
           </button>
+          {#if showBleed}
+            <button class="tab-btn" class:active={activeTab === 'bleed'} onclick={() => goToTab('bleed')} title="Bleed synthetic design">
+              Bleed
+            </button>
+          {/if}
         </div>
 
         <div class="sidebar-content">
@@ -708,6 +723,8 @@
             {#key workspacePath}
               <MemoryPanel {workspacePath} />
             {/key}
+          {:else if activeTab === 'bleed' && showBleed}
+            <BleedPanel bind:draft={bleedDraft} />
           {/if}
         </div>
       </aside>
@@ -992,6 +1009,10 @@
     display: flex;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .sidebar-tabs.with-bleed {
+    overflow-x: auto;
   }
 
   .tab-btn {

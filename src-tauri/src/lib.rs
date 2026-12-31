@@ -1,6 +1,8 @@
 mod agent;
+mod bleed;
 mod craft;
 mod db;
+mod design_scratch;
 mod devserver;
 mod git;
 mod github;
@@ -21,6 +23,9 @@ pub fn run() {
     let db_state = db::init_db().expect("failed to initialize sqlite database");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(bleed::plugin())
+        .manage(bleed::Bleed::from_env())
         .manage(db_state)
         .manage(TerminalState::default())
         .manage(GitWatchState::default())
@@ -129,6 +134,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<bleed::Bleed>().cancel();
                 app.state::<AgentState>().shutdown();
                 app.state::<CraftState>().shutdown();
                 app.state::<DevServerState>().shutdown();
