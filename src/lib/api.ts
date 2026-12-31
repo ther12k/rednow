@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { ReviewComment } from './reviewBrief.mjs';
+import type { ReviewRecord } from './reviewPersistence.mjs';
 import type {
   FileEntry,
   WorkspaceListing,
@@ -283,6 +285,12 @@ export const api = {
 
   setSetting: (key: string, value: string): Promise<void> =>
     invoke('db_set_setting', { key, value }),
+
+  getReviewSetting: (key: string): Promise<ReviewRecord> =>
+    invoke('db_get_review_setting', { key }),
+
+  compareAndSwapReviewSetting: (key: string, expectedRevision: number, comments: ReviewComment[]): Promise<boolean> =>
+    invoke('db_compare_and_swap_review_setting', { key, expectedRevision, comments }),
 
   getRecentWorkspaces: (): Promise<string[]> =>
     invoke('db_get_recent_workspaces'),

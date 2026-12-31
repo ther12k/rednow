@@ -1,16 +1,18 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { DevServerConfig, PreviewCaptureEvent } from '../lib/types';
+  import type { DevServerConfig } from '../lib/types';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { captureState } from '../lib/captureState.svelte';
   import CaptureInspector from './CaptureInspector.svelte';
   let {
     workspacePath = '',
     initialUrl = '',
+    onReviewBrief,
   }: {
     workspacePath: string;
     initialUrl?: string;
+    onReviewBrief: (workspace: string, brief: string) => void;
   } = $props();
 
   let configs = $state<DevServerConfig[]>([]);
@@ -26,9 +28,9 @@
   let historyIndex = $state(-1);
 
   let unlistenStatus: UnlistenFn | null = null;
-  let unlistenCapture: UnlistenFn | null = null;
   let unlistenGit: UnlistenFn | null = null;
-  let inspectDir = $state('');
+  let inspectCapture = $state('');
+  let captureIds = $state<string[]>([]);
   let mode = $state<'page' | 'inspect'>('page');
   let autoReload = $state(true);
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -40,6 +42,28 @@
   // WebKitGTK cannot reliably distinguish iframe-originated Tauri IPC from
   // the privileged app window. Keep arbitrary pages external on Linux.
   const inlinePreviewAllowed = !navigator.userAgent.toLowerCase().includes('linux');
+
+  const completedCapture = $derived.by(() => {
+    const event = captureState.lastEvent;
+    if (event?.stage !== 'done' || event.workspace !== workspacePath) return '';
+    const id = event.directory?.split(/[\\/]/).pop() ?? '';
+    return /^\d+$/.test(id) ? id : '';
+  });
+  const availableCaptures = $derived(
+    [...new Set([...captureIds, ...(completedCapture ? [completedCapture] : [])])]
+      .sort((a, b) => b.length - a.length || b.localeCompare(a))
+  );
+
+  function inspect(id: string) {
+    if (!availableCaptures.includes(id)) return;
+    inspectCapture = id;
+    mode = 'inspect';
+  }
+
+  function captureLabel(id: string): string {
+    const date = new Date(Number(id) / 1_000_000);
+    return Number.isFinite(date.getTime()) ? date.toLocaleString() : id;
+  }
 
   function isReloadableLocalUrl(value: string): boolean {
     try {
@@ -191,20 +215,6 @@
       ))) return;
       void loadServerStatus(workspacePath);
 
-      // Capture events are tracked app-wide (App.svelte) so closing this pane
-      // mid-capture cannot orphan the result. Only mirror the artifact path
-      // locally when completion belongs to the workspace shown here.
-      if (!(await retainListener(
-        () => api.onPreviewCapture((payload) => {
-          if (disposed) return;
-          if (payload.workspace !== workspacePath) return;
-          if (payload.stage === 'done' && payload.directory) {
-            inspectDir = payload.directory;
-          }
-        }),
-        (unlisten) => (unlistenCapture = unlisten)
-      ))) return;
-
       await retainListener(
         () => api.onGitChanged((payload) => {
           if (!disposed && payload.repo_path === workspacePath) scheduleAutoReload();
@@ -226,7 +236,6 @@
     serverSnapshotRequestId++;
     clearReloadTimer();
     if (unlistenStatus) unlistenStatus();
-    if (unlistenCapture) unlistenCapture();
     if (unlistenGit) unlistenGit();
   });
 
@@ -240,13 +249,8 @@
     if (path !== observedWorkspace) {
       observedWorkspace = path;
       clearReloadTimer();
-      // Restore the capture result only for the workspace that owns it.
-      inspectDir =
-        captureState.lastEvent?.workspace === path &&
-        captureState.lastEvent.stage === 'done' &&
-        captureState.lastEvent.directory
-          ? captureState.lastEvent.directory
-          : '';
+      inspectCapture = '';
+      captureIds = [];
       mode = 'page';
       runningIds = new Set();
       serverEventVersion++;
@@ -263,6 +267,27 @@
     ) {
       clearReloadTimer();
     }
+  });
+
+  // Read the on-disk catalog on open and when app-scoped capture tracking
+  // reports completion. This also makes older captures reachable after restart.
+  $effect(() => {
+    const path = workspacePath;
+    const completed = completedCapture;
+    if (!path) return;
+    let current = true;
+    const root = `${path.replace(/[\\/]$/, '')}/.rednow/captures`;
+    void api.listFiles(root, 1).then((entries) => {
+      if (!current || path !== workspacePath) return;
+      captureIds = entries
+        .filter((entry) => entry.is_dir && /^\d+$/.test(entry.name) &&
+          entry.children?.some((file) => !file.is_dir && file.name === 'capture.json'))
+        .map((entry) => entry.name);
+    }).catch(() => {
+      // A workspace without captures does not have this directory yet.
+      if (current && path === workspacePath) captureIds = completed ? [completed] : [];
+    });
+    return () => { current = false; };
   });
 
   // Keep our own ref on the repo watcher so reloads work while any preview
@@ -304,6 +329,20 @@
           <option value={cfg.label}>
             {runningIds.has(cfg.label) ? '● ' : ''}{cfg.label}
           </option>
+        {/each}
+      </select>
+    {/if}
+
+    {#if availableCaptures.length}
+      <select
+        class="server-select"
+        aria-label="Inspect saved capture"
+        value={mode === 'inspect' ? inspectCapture : ''}
+        onchange={(event) => inspect(event.currentTarget.value)}
+      >
+        <option value="" disabled>Saved captures...</option>
+        {#each availableCaptures as id (id)}
+          <option value={id}>{captureLabel(id)}</option>
         {/each}
       </select>
     {/if}
@@ -386,15 +425,15 @@
         {status.message}
       </span>
       {#if status.directory}
-        <button
-          class="btn-reveal"
-          onclick={() => {
-            mode = 'inspect';
-          }}
-          disabled={mode === 'inspect'}
-        >
-          Inspect
-        </button>
+        {#if completedCapture}
+          <button
+            class="btn-reveal"
+            onclick={() => inspect(completedCapture)}
+            disabled={mode === 'inspect' && inspectCapture === completedCapture}
+          >
+            Inspect
+          </button>
+        {/if}
         <button
           class="btn-reveal"
           onclick={() => {
@@ -414,14 +453,16 @@
   {/if}
 
   <div class="preview-viewport" data-mode={viewport}>
-    {#if mode === 'inspect' && inspectDir}
+    {#if mode === 'inspect' && inspectCapture}
       <div class="inspect-wrap">
         <div class="inspect-bar">
           <button class="btn-reveal" onclick={() => (mode = 'page')}>← Back to page</button>
-          <span class="inspect-hint">Measured from the latest capture (clean-room)</span>
+          <span class="inspect-hint">{captureLabel(inspectCapture)}</span>
         </div>
         <div class="inspect-body">
-          <CaptureInspector captureDir={inspectDir} />
+          {#key inspectCapture}
+            <CaptureInspector {workspacePath} captureId={inspectCapture} {onReviewBrief} />
+          {/key}
         </div>
       </div>
     {:else if currentUrl && !inlinePreviewAllowed}

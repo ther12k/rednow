@@ -6,13 +6,14 @@
   import type { AgentRuntimeSnapshot, FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
-  import AgentStudio, { hasPendingOrUnsentDrafts } from './components/AgentStudio.svelte';
+  import AgentStudio, { hasPendingOrUnsentDrafts, queueReviewBrief } from './components/AgentStudio.svelte';
   import GitStatusPanel from './components/GitStatusPanel.svelte';
   import WorktreePanel from './components/WorktreePanel.svelte';
   import DevServerPanel from './components/DevServerPanel.svelte';
   import FigmaPanel from './components/FigmaPanel.svelte';
   import CraftPanel from './components/CraftPanel.svelte';
   import PreviewPanel from './components/PreviewPanel.svelte';
+  import { reviewComments } from './lib/reviewComments';
   import MemoryPanel from './components/MemoryPanel.svelte';
 
   // Workspace State
@@ -79,6 +80,13 @@
     toastTimer = setTimeout(() => {
       toastMessage = null;
     }, 4000);
+  }
+
+  function stageReviewBrief(workspace: string, brief: string) {
+    if (!workspace || workspace !== workspacePath || !brief) return;
+    queueReviewBrief(workspace, brief);
+    showAgentStudio = true;
+    showToast('Review brief queued in Agent Studio.');
   }
 
   $effect(() => {
@@ -182,6 +190,11 @@
       }
       checkingClose = true;
       try {
+        if (reviewComments.hasPendingReviewSaves()) {
+          event.preventDefault();
+          showToast('Wait for the review comment to finish saving before closing.');
+          return;
+        }
         if (openTabs.some((tab) => tab.isSaving)) {
           event.preventDefault();
           showToast('Wait for the current save to finish before closing.');
@@ -199,6 +212,8 @@
           return;
         }
         const warnings: string[] = [];
+        const failedReviews = reviewComments.failedChanges();
+        if (failedReviews.length) warnings.push('Pending review changes will be lost.');
         const dirtyCount = openTabs.filter((tab) => tab.isDirty).length;
         if (dirtyCount) warnings.push(`${dirtyCount} file(s) have unsaved changes.`);
         if (hasPendingOrUnsentDrafts()) warnings.push('Unsent agent prompts will be lost.');
@@ -254,9 +269,15 @@
           showToast('Wait for the current save to finish before closing.');
           return;
         }
+        if (reviewComments.hasPendingReviewSaves()) {
+          event.preventDefault();
+          showToast('Wait for the review comment to finish saving before closing.');
+          return;
+        }
         const newEdits = openTabs.some((tab) => tab.isDirty && confirmedDirty.get(tab.path) !== tab.content);
         const newDrafts = !confirmedDrafts && hasPendingOrUnsentDrafts();
-        if ((newEdits || newDrafts) && !confirm('New unsaved changes appeared while closing. Discard them and close?')) {
+        const newFailedReviews = reviewComments.failedChanges().some((change) => !failedReviews.includes(change));
+        if ((newEdits || newDrafts || newFailedReviews) && !confirm('New unsaved changes appeared while closing. Discard them and close?')) {
           event.preventDefault();
         }
       } finally {
@@ -747,7 +768,7 @@
 
         {#if showPreview}
           <div class="preview-pane">
-            <PreviewPanel {workspacePath} initialUrl={previewUrl} />
+            <PreviewPanel {workspacePath} initialUrl={previewUrl} onReviewBrief={stageReviewBrief} />
           </div>
         {/if}
       </div>

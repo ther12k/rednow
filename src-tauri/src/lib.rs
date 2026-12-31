@@ -108,6 +108,8 @@ pub fn run() {
             db::db_delete_conversation,
             db::db_get_setting,
             db::db_set_setting,
+            db::db_get_review_setting,
+            db::db_compare_and_swap_review_setting,
             db::db_get_recent_workspaces,
             db::db_record_workspace,
             db::db_get_agent_session,

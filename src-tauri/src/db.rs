@@ -412,19 +412,20 @@ pub fn db_delete_conversation(
 
 #[tauri::command]
 pub fn db_get_setting(state: tauri::State<DbState>, key: String) -> Result<Option<String>, String> {
-    let conn = state.conn.lock().unwrap();
-    let mut stmt = conn
-        .prepare("SELECT value FROM app_settings WHERE key = ?1")
-        .map_err(|e| e.to_string())?;
-
-    let mut rows = stmt.query(params![key]).map_err(|e| e.to_string())?;
-    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        let val: String = row.get(0).map_err(|e| e.to_string())?;
-        Ok(Some(val))
-    } else {
-        Ok(None)
-    }
+    get_setting(&state.conn.lock().unwrap(), &key)
 }
+
+fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM app_settings WHERE key = ?1",
+        [key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+const REVIEW_SETTING_PREFIX: &str = "review-comments:v1:";
 
 #[tauri::command]
 pub fn db_set_setting(
@@ -432,6 +433,9 @@ pub fn db_set_setting(
     key: String,
     value: String,
 ) -> Result<(), String> {
+    if key.starts_with(REVIEW_SETTING_PREFIX) {
+        return Err("Review comments require a revision-checked write".into());
+    }
     let conn = state.conn.lock().unwrap();
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
@@ -439,6 +443,88 @@ pub fn db_set_setting(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReviewSetting {
+    revision: u32,
+    comments: Vec<serde_json::Value>,
+}
+
+fn read_review_setting(conn: &Connection, key: &str) -> Result<ReviewSetting, String> {
+    if !key.starts_with(REVIEW_SETTING_PREFIX) {
+        return Err("Invalid review setting key".into());
+    }
+    match get_setting(conn, key)? {
+        None => Ok(ReviewSetting {
+            revision: 0,
+            comments: vec![],
+        }),
+        Some(raw) => {
+            let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            match value {
+                // The first checked write upgrades a legacy array in place.
+                serde_json::Value::Array(comments) => Ok(ReviewSetting {
+                    revision: 0,
+                    comments,
+                }),
+                other => serde_json::from_value(other).map_err(|e| e.to_string()),
+            }
+        }
+    }
+}
+
+fn compare_and_swap_review_setting(
+    conn: &mut Connection,
+    key: &str,
+    expected_revision: u32,
+    comments: Vec<serde_json::Value>,
+) -> Result<bool, String> {
+    // Acquire SQLite's writer lock before reading so other connections cannot
+    // change the record between the revision check and the write.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let current = read_review_setting(&tx, key)?;
+    if current.revision != expected_revision {
+        return Ok(false);
+    }
+    let revision = expected_revision
+        .checked_add(1)
+        .ok_or("Review revision exhausted")?;
+    let value =
+        serde_json::to_string(&ReviewSetting { revision, comments }).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn db_get_review_setting(
+    state: tauri::State<DbState>,
+    key: String,
+) -> Result<ReviewSetting, String> {
+    read_review_setting(&state.conn.lock().unwrap(), &key)
+}
+
+#[tauri::command]
+pub fn db_compare_and_swap_review_setting(
+    state: tauri::State<DbState>,
+    key: String,
+    expected_revision: u32,
+    comments: Vec<serde_json::Value>,
+) -> Result<bool, String> {
+    compare_and_swap_review_setting(
+        &mut state.conn.lock().unwrap(),
+        &key,
+        expected_revision,
+        comments,
+    )
 }
 
 #[tauri::command]
@@ -746,6 +832,59 @@ pub(crate) fn test_database() -> DbState {
     initialize_schema(&conn).unwrap();
     DbState {
         conn: Mutex::new(conn),
+    }
+}
+
+#[cfg(test)]
+mod review_setting_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn review_revision_rejects_stale_writers_on_separate_connections() {
+        let mut first = Connection::open("file:rednow-review-cas?mode=memory&cache=shared").unwrap();
+        let mut second = Connection::open("file:rednow-review-cas?mode=memory&cache=shared").unwrap();
+        initialize_schema(&first).unwrap();
+        let key = "review-comments:v1:project:42";
+        assert_eq!(read_review_setting(&first, key).unwrap().revision, 0);
+        first
+            .execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)",
+                params![key, r#"[{"id":"legacy"}]"#],
+            )
+            .unwrap();
+        let legacy = read_review_setting(&first, key).unwrap();
+        let stale = read_review_setting(&second, key).unwrap();
+        assert_eq!(legacy.revision, 0);
+        assert_eq!(legacy.comments, vec![json!({"id": "legacy"})]);
+        assert_eq!(stale.revision, legacy.revision);
+        assert_eq!(stale.comments, legacy.comments);
+
+        let mut first_comments = legacy.comments;
+        first_comments.push(json!({"id": "first"}));
+        assert!(
+            compare_and_swap_review_setting(&mut first, key, legacy.revision, first_comments.clone())
+                .unwrap()
+        );
+        let mut stale_comments = stale.comments;
+        stale_comments.push(json!({"id": "second"}));
+        assert!(
+            !compare_and_swap_review_setting(&mut second, key, stale.revision, stale_comments)
+                .unwrap()
+        );
+        let latest = read_review_setting(&second, key).unwrap();
+        assert_eq!(latest.revision, 1);
+        assert_eq!(latest.comments, first_comments);
+
+        let mut merged = latest.comments;
+        merged.push(json!({"id": "second"}));
+        assert!(
+            compare_and_swap_review_setting(&mut second, key, latest.revision, merged.clone())
+                .unwrap()
+        );
+        let committed = read_review_setting(&first, key).unwrap();
+        assert_eq!(committed.revision, 2);
+        assert_eq!(committed.comments, merged);
     }
 }
 

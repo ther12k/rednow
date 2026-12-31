@@ -1,17 +1,25 @@
 <script lang="ts" module>
+  import { SvelteMap } from 'svelte/reactivity';
+
   // Keep unsent/rejected drafts across panel remounts. Run transcripts remain
   // backend-owned; these maps only cover the brief invoke-before-accept window.
   const promptDrafts = new Map<string, string>();
   const unboundDrafts = new Map<string, string>();
+  const queuedReviewBriefs = new SvelteMap<string, string>();
   const deliveredExternalPrompts = new Map<string, string>();
   const startErrors = new Map<string, string>();
   const pendingSubmissions = new Set<string>();
   const submissionEvent = 'rednow:agent-submission-changed';
 
   export function hasPendingOrUnsentDrafts(): boolean {
-    return pendingSubmissions.size > 0 ||
+    return pendingSubmissions.size > 0 || queuedReviewBriefs.size > 0 ||
       [...promptDrafts.values(), ...unboundDrafts.values()].some((draft) => draft.trim().length > 0);
   }
+  export function queueReviewBrief(workspace: string, brief: string) {
+    const previous = queuedReviewBriefs.get(workspace);
+    queuedReviewBriefs.set(workspace, previous ? `${previous}\n\n${brief}` : brief);
+  }
+
   function notifySubmissionChange(conversationId: string) {
     window.dispatchEvent(new CustomEvent(submissionEvent, { detail: conversationId }));
   }
@@ -352,7 +360,18 @@
     }
   });
 
-  // Keep the model selection valid for the active provider (default wins)
+  $effect(() => {
+    const workspace = workspacePath;
+    const brief = queuedReviewBriefs.get(workspace);
+    // Wait for a workspace-bound conversation and for any rejected submission
+    // to restore its draft before appending. No agent run starts here.
+    if (!brief || !activeConversationId || conversationWorkspace !== workspace || isSubmitting) return;
+    untrack(() => {
+      setDraft(inputPrompt.trim() ? `${inputPrompt}\n\n${brief}` : brief);
+      queuedReviewBriefs.delete(workspace);
+    });
+  });
+
   $effect(() => {
     if (providerModels.length > 0 && !providerModels.some((m) => m.id === selectedModel)) {
       selectedModel = (providerModels.find((m) => m.is_default) || providerModels[0]).id;
@@ -483,6 +502,9 @@
   <div class="messages-container" bind:this={chatScrollElement}>
     {#if conversationNotice || syncNotice || runNotice}
       <div class="approval-notice" role="alert">{conversationNotice || syncNotice || runNotice}</div>
+    {/if}
+    {#if queuedReviewBriefs.has(workspacePath)}
+      <div class="run-elsewhere" role="status">Review brief queued for this workspace.</div>
     {/if}
     {#if hasUnsavedOutput}
       <div class="approval-notice" role="alert">
