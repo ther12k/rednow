@@ -1,45 +1,68 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { api } from './lib/api';
   import { startCaptureTracking } from './lib/captureState.svelte';
-  import type { FileEntry, PaletteCommand } from './lib/types';
+  import type { AgentRuntimeSnapshot, DevServerTarget, FileEntry, PaletteCommand } from './lib/types';
   import CommandPalette from './components/CommandPalette.svelte';
   import FileTree from './components/FileTree.svelte';
-  import Editor from './components/Editor.svelte';
-  import Terminal from './components/Terminal.svelte';
-  import AgentStudio from './components/AgentStudio.svelte';
+  import AgentStudio, { hasPendingOrUnsentDrafts, queueAgentDraft } from './components/AgentStudio.svelte';
   import GitStatusPanel from './components/GitStatusPanel.svelte';
   import WorktreePanel from './components/WorktreePanel.svelte';
   import DevServerPanel from './components/DevServerPanel.svelte';
   import FigmaPanel from './components/FigmaPanel.svelte';
   import CraftPanel from './components/CraftPanel.svelte';
+  import BleedPanel from './components/BleedPanel.svelte';
+  import { bleedEnabled, type ScratchDraft } from './lib/bleed';
   import PreviewPanel from './components/PreviewPanel.svelte';
+  import { reviewComments } from './lib/reviewComments';
   import MemoryPanel from './components/MemoryPanel.svelte';
 
   // Workspace State
   // Must not default to a machine-specific path: the remembered workspace or
   // the user's Open/Clone action supplies it. Empty skips the startup load.
   let workspacePath = $state('');
+  let workspaceInput = $state('');
+  let workspaceRequest = 0;
+  let workspaceVersion = 0;
   let fileTree = $state<FileEntry[]>([]);
-  let activeTab = $state<'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory'>('files');
-  let agentPrompt = $state('');
+  type SidebarTab = 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory' | 'bleed';
+  let activeTab = $state<SidebarTab>('files');
+  let showBleed = $state(false);
+  let bleedDraft = $state<ScratchDraft | null>(null);
 
   // Editor State
   interface OpenTab {
     path: string;
     name: string;
     content: string;
+    savedContent: string;
+    resolvedPath: string;
     isDirty: boolean;
+    isSaving: boolean;
   }
   let openTabs = $state<OpenTab[]>([]);
   let activeFilePath = $state<string | null>(null);
+  let EditorComponent = $state<typeof import('./components/Editor.svelte').default | null>(null);
+  let editorImport: Promise<typeof import('./components/Editor.svelte')> | null = null;
+  let TerminalComponent = $state<typeof import('./components/Terminal.svelte').default | null>(null);
+
+  function loadEditor() {
+    if (!editorImport) {
+      editorImport = import('./components/Editor.svelte').catch((error) => {
+        editorImport = null;
+        throw error;
+      });
+    }
+    return editorImport;
+  }
 
   // Panel Visibility
   let showSidebar = $state(true);
-  let showTerminal = $state(true);
+  let showTerminal = $state(false);
   let showAgentStudio = $state(true);
   let showPreview = $state(false);
-  let previewUrl = $state('');
+  let previewServer = $state<DevServerTarget | null>(null);
   let paletteOpen = $state(false);
   let showClone = $state(false);
   let cloneUrl = $state('');
@@ -53,62 +76,266 @@
 
   // Toast feedback
   let toastMessage = $state<string | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
   function showToast(msg: string) {
     toastMessage = msg;
-    setTimeout(() => {
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
       toastMessage = null;
-    }, 2500);
+    }, 4000);
   }
 
-  async function loadWorkspace(path: string) {
-    if (!path.trim()) return;
+  function stageReviewBrief(workspace: string, brief: string) {
+    if (!workspace || workspace !== workspacePath || !brief) return;
+    stageAgentDraft(brief);
+    showToast('Review brief queued in Agent Studio.');
+  }
+
+  function stageAgentDraft(text: string) {
+    if (!workspacePath || !text.trim()) return;
+    queueAgentDraft(workspacePath, text);
+    showAgentStudio = true;
+  }
+
+  $effect(() => {
+    if (showTerminal && workspacePath && !TerminalComponent) {
+      void import('./components/Terminal.svelte').then((module) => {
+        TerminalComponent = module.default;
+      }).catch((error) => {
+        showTerminal = false;
+        showToast(`Cannot load terminal: ${error}`);
+      });
+    }
+  });
+
+  async function loadWorkspace(path: string): Promise<boolean> {
+    const requestedPath = path.trim();
+    if (!requestedPath) return false;
+    const request = ++workspaceRequest;
     try {
-      workspacePath = path;
-      fileTree = await api.listFiles(path, 4);
-      await api.recordWorkspace(path);
-      showToast(`Loaded workspace: ${path.split('/').pop()}`);
+      const next = await api.openWorkspace(requestedPath, 4);
+      if (request !== workspaceRequest) return false;
+      const switching = next.path !== workspacePath;
+      const previousWorkspace = workspacePath;
+      if (switching && openTabs.some((tab) => tab.isSaving)) {
+        showToast('Wait for the current save to finish before switching workspaces.');
+        return false;
+      }
+      if (switching) {
+        const dirty = openTabs.filter((tab) => tab.isDirty);
+        if (dirty.length && !confirm(`Discard unsaved changes in ${dirty.length} file(s) and switch workspaces?`)) {
+          return false;
+        }
+        workspaceVersion++;
+        openTabs = [];
+        activeFilePath = null;
+        showNewEntryInput = null;
+        newEntryName = '';
+        previewServer = null;
+        showPreview = false;
+      }
+      workspacePath = next.path;
+      workspaceInput = next.path;
+      fileTree = next.files;
+      const name = next.path.split(/[\\/]/).filter(Boolean).pop() || next.path;
+      showToast(switching && previousWorkspace
+        ? `Loaded ${name}. Previous workspace sessions continue in the background.`
+        : `Loaded workspace: ${name}`);
+      void api.recordWorkspace(next.path).catch((error) => console.error('Failed to record workspace:', error));
+      return true;
     } catch (e) {
-      console.error('Failed to load workspace:', e);
-      showToast(`Error: ${e}`);
+      if (request === workspaceRequest) {
+        console.error('Failed to load workspace:', e);
+        showToast(`Error: ${e}`);
+      }
+      return false;
     }
   }
 
-  onMount(async () => {
+  async function settleAgentForClose(runId: string): Promise<AgentRuntimeSnapshot | null> {
+    const deadline = Date.now() + 4000;
+    async function withinDeadline<T>(promise: Promise<T>): Promise<T | null> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())); }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    try {
+      // The run may have completed between the snapshot and cancellation.
+      const cancelled = await withinDeadline(api.cancelAgent(runId).then(() => true, () => true));
+      if (!cancelled) return null;
+      while (Date.now() < deadline) {
+        const state = await withinDeadline(api.getAgentRuntimeState());
+        if (!state || state.active?.run_id !== runId) return state;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    } catch (error) {
+      console.error('Failed to settle agent before closing:', error);
+    }
+    return null;
+  }
+
+  onMount(() => {
+    let disposed = false;
+    let unlistenClose: (() => void) | undefined;
+
+    void bleedEnabled().then((enabled) => {
+      if (!disposed) showBleed = enabled;
+    }).catch(console.error);
+
     // Capture completion is app-scoped: closing the Preview pane mid-capture
     // must not lose the result.
     startCaptureTracking((handler) => api.onPreviewCapture(handler));
 
-    // Check if there is a remembered workspace in db
-    try {
-      const recents = await api.getRecentWorkspaces();
-      if (recents.length > 0) {
-        workspacePath = recents[0];
+    let checkingClose = false;
+    void getCurrentWindow().onCloseRequested(async (event) => {
+      if (checkingClose) {
+        event.preventDefault();
+        return;
       }
-    } catch (e) {}
+      checkingClose = true;
+      try {
+        if (reviewComments.hasPendingReviewSaves()) {
+          event.preventDefault();
+          showToast('Wait for the review comment to finish saving before closing.');
+          return;
+        }
+        if (openTabs.some((tab) => tab.isSaving)) {
+          event.preventDefault();
+          showToast('Wait for the current save to finish before closing.');
+          return;
+        }
+        const [terminals, servers, agent, craft] = await Promise.allSettled([
+          api.listPtySessions(),
+          api.listDevServerSnapshots(),
+          api.getAgentRuntimeState(),
+          api.getCraftRuntimeSnapshot(),
+        ]);
+        if (openTabs.some((tab) => tab.isSaving)) {
+          event.preventDefault();
+          showToast('Wait for the current save to finish before closing.');
+          return;
+        }
+        const warnings: string[] = [];
+        const failedReviews = reviewComments.failedChanges();
+        if (failedReviews.length) warnings.push('Pending review changes will be lost.');
+        const dirtyCount = openTabs.filter((tab) => tab.isDirty).length;
+        if (dirtyCount) warnings.push(`${dirtyCount} file(s) have unsaved changes.`);
+        if (hasPendingOrUnsentDrafts()) warnings.push('Unsent agent prompts will be lost.');
+        if (terminals.status === 'fulfilled' && terminals.value.length) {
+          warnings.push(`${terminals.value.length} terminal session(s) will be ended; detached jobs may continue.`);
+        }
+        if (servers.status === 'fulfilled') {
+          const count = servers.value.reduce((total, workspace) => total + workspace.servers.length, 0);
+          if (count) warnings.push(`${count} development server(s) will be stopped; detached jobs may continue.`);
+        }
+        if (agent.status === 'fulfilled') {
+          if (agent.value.active) warnings.push('The active agent run will be stopped; detached jobs may continue.');
+          if (agent.value.active?.persistence_error || agent.value.unsaved.some((run) => run.persistence_error)) {
+            warnings.push('Some agent output has not been saved and may be lost.');
+          }
+        }
+        if (craft.status === 'fulfilled') {
+          if (craft.value.active_tool_count) {
+            warnings.push(`${craft.value.active_tool_count} Craft tool(s) will be stopped; subprocesses may continue.`);
+          }
+          if (craft.value.capturing) warnings.push('The active preview capture will be stopped; subprocesses may continue.');
+        }
+        if (terminals.status === 'rejected' || servers.status === 'rejected' || agent.status === 'rejected' || craft.status === 'rejected') {
+          warnings.push('Some running sessions could not be checked and may be stopped.');
+        }
+        if (warnings.length && !confirm(`${warnings.join('\n')}\n\nClose Rednow?`)) {
+          event.preventDefault();
+          return;
+        }
+        const confirmedDirty = new Map(openTabs.filter((tab) => tab.isDirty).map((tab) => [tab.path, tab.content]));
+        const confirmedDrafts = hasPendingOrUnsentDrafts();
+        if (agent.status === 'fulfilled' && agent.value.active) {
+          const settled = await settleAgentForClose(agent.value.active.run_id);
+          if (settled?.active) {
+            event.preventDefault();
+            showToast('Another agent run started while closing. Review it before closing.');
+            return;
+          }
+          const message = !settled
+            ? 'Could not confirm that the agent stopped and its output was saved. Close anyway?'
+            : settled.unsaved.some((run) => run.persistence_error)
+              ? 'Some agent output could not be saved and will be lost. Close anyway?'
+              : null;
+          if (message && !confirm(message)) {
+            event.preventDefault();
+            showAgentStudio = true;
+            showToast('Rednow remains open so you can review the agent output.');
+            return;
+          }
+        }
+        if (openTabs.some((tab) => tab.isSaving)) {
+          event.preventDefault();
+          showToast('Wait for the current save to finish before closing.');
+          return;
+        }
+        if (reviewComments.hasPendingReviewSaves()) {
+          event.preventDefault();
+          showToast('Wait for the review comment to finish saving before closing.');
+          return;
+        }
+        const newEdits = openTabs.some((tab) => tab.isDirty && confirmedDirty.get(tab.path) !== tab.content);
+        const newDrafts = !confirmedDrafts && hasPendingOrUnsentDrafts();
+        const newFailedReviews = reviewComments.failedChanges().some((change) => !failedReviews.includes(change));
+        if ((newEdits || newDrafts || newFailedReviews) && !confirm('New unsaved changes appeared while closing. Discard them and close?')) {
+          event.preventDefault();
+        }
+      } finally {
+        checkingClose = false;
+      }
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenClose = unlisten;
+    }).catch((error) => console.error('Failed to enable close protection:', error));
 
-    loadWorkspace(workspacePath);
+    void api.getRecentWorkspaces().then((recents) => {
+      if (!disposed && workspaceRequest === 0 && !workspaceInput && recents.length) {
+        void loadWorkspace(recents[0]);
+      }
+    }).catch((error) => console.error('Failed to load recent workspaces:', error));
+
+    return () => {
+      disposed = true;
+      unlistenClose?.();
+    };
   });
 
   async function openFile(path: string) {
+    if (!workspacePath) return;
     const existing = openTabs.find((t) => t.path === path);
     if (existing) {
       activeFilePath = path;
       return;
     }
 
+    const workspace = workspacePath;
+    const version = workspaceVersion;
     try {
-      const content = await api.readFile(path);
-      const name = path.split('/').pop() || path;
-      openTabs.push({
-        path,
-        name,
-        content,
-        isDirty: false,
-      });
+      const [file, editor] = await Promise.all([
+        api.readWorkspaceFile(workspace, path),
+        loadEditor(),
+      ]);
+      if (version !== workspaceVersion) return;
+      EditorComponent = editor.default;
+      if (!openTabs.some((tab) => tab.path === path)) {
+        const name = path.split(/[\\/]/).pop() || path;
+        openTabs.push({ path, name, content: file.content, savedContent: file.content, resolvedPath: file.resolved_path, isDirty: false, isSaving: false });
+      }
       activeFilePath = path;
     } catch (e) {
-      showToast(`Cannot read file: ${e}`);
+      if (version === workspaceVersion) showToast(`Cannot read file: ${e}`);
     }
   }
 
@@ -116,6 +343,12 @@
     if (e) e.stopPropagation();
     const idx = openTabs.findIndex((t) => t.path === path);
     if (idx === -1) return;
+    const tab = openTabs[idx];
+    if (tab.isSaving) {
+      showToast('Wait for the save to finish before closing this file.');
+      return;
+    }
+    if (tab.isDirty && !confirm(`Discard unsaved changes in ${tab.name}?`)) return;
 
     openTabs.splice(idx, 1);
     if (activeFilePath === path) {
@@ -126,14 +359,31 @@
   async function saveActiveFile() {
     if (!activeFilePath) return;
     const tab = openTabs.find((t) => t.path === activeFilePath);
-    if (!tab) return;
+    if (!tab || !tab.isDirty || tab.isSaving) return;
 
+    const content = tab.content;
+    const expected = tab.savedContent;
+    tab.isSaving = true;
     try {
-      await api.writeFile(tab.path, tab.content);
-      tab.isDirty = false;
-      showToast(`Saved ${tab.name}`);
+      let result = await api.writeFile(workspacePath, tab.path, content, expected, tab.resolvedPath);
+      if (result.status === 'conflict') {
+        if (!confirm(`${tab.name} changed on disk since it was opened or last saved. Overwrite those changes with your editor version?`)) {
+          showToast('Save cancelled. Your editor changes are still open.');
+          return;
+        }
+        result = await api.writeFile(workspacePath, tab.path, content, result.current_content, tab.resolvedPath);
+        if (result.status === 'conflict') {
+          showToast('The file changed again. Review it and save again.');
+          return;
+        }
+      }
+      tab.savedContent = content;
+      tab.isDirty = tab.content !== content;
+      showToast(tab.isDirty ? `Saved ${tab.name}; newer edits remain unsaved.` : `Saved ${tab.name}`);
     } catch (e) {
       showToast(`Save failed: ${e}`);
+    } finally {
+      tab.isSaving = false;
     }
   }
 
@@ -142,21 +392,25 @@
     const tab = openTabs.find((t) => t.path === activeFilePath);
     if (tab && tab.content !== newContent) {
       tab.content = newContent;
-      tab.isDirty = true;
+      tab.isDirty = newContent !== tab.savedContent;
     }
   }
 
-  async function createNewEntry() {    if (!newEntryName.trim() || !showNewEntryInput) return;
-    const fullPath = workspacePath + '/' + newEntryName.trim();
+  async function createNewEntry() {
+    if (!workspacePath || !newEntryName.trim() || !showNewEntryInput) return;
+    const workspace = workspacePath;
+    const version = workspaceVersion;
+    const name = newEntryName.trim();
     const isDir = showNewEntryInput === 'dir';
 
     try {
-      await api.createEntry(fullPath, isDir);
+      const fullPath = await api.createEntry(workspace, name, isDir);
+      if (version !== workspaceVersion) return;
       newEntryName = '';
       showNewEntryInput = null;
-      await loadWorkspace(workspacePath);
-      if (!isDir) {
-        openFile(fullPath);
+      const refreshed = await loadWorkspace(workspace);
+      if (refreshed && version === workspaceVersion && !isDir) {
+        void openFile(fullPath);
       }
     } catch (e) {
       showToast(`Creation failed: ${e}`);
@@ -169,8 +423,12 @@
     showClone = !showClone;
     cloneError = null;
     // Default destination: sibling of the current workspace's folder
-    const ws = workspacePath.replace(/\/$/, '');
-    cloneParent = ws.split('/').slice(0, -1).join('/') || ws;
+    const ws = workspacePath.replace(/[\\/]+$/, '') || workspacePath;
+    const separator = Math.max(ws.lastIndexOf('/'), ws.lastIndexOf('\\'));
+    cloneParent = /^[a-z]:[\\/]+$/i.test(workspacePath) ? workspacePath
+      : separator === 0 || (separator === 2 && /^[a-z]:/i.test(ws))
+        ? ws.slice(0, separator + 1)
+        : separator > 0 ? ws.slice(0, separator) : ws;
   }
 
   async function runClone() {
@@ -183,7 +441,9 @@
       const target = await api.cloneRepository(repositoryUrl, parentDirectory);
       showClone = false;
       cloneUrl = '';
-      await loadWorkspace(target);
+      if (!(await loadWorkspace(target))) {
+        showToast(`Cloned to ${target}; the current workspace was not changed.`);
+      }
     } catch (e) {
       cloneError = String(e);
     } finally {
@@ -191,12 +451,12 @@
     }
   }
 
-  function goToTab(tab: 'files' | 'git' | 'worktrees' | 'servers' | 'figma' | 'craft' | 'memory') {
+  function goToTab(tab: SidebarTab) {
     activeTab = tab;
     showSidebar = true;
   }
 
-  const paletteCommands: PaletteCommand[] = [
+  const paletteCommands: PaletteCommand[] = $derived([
     { id: 'toggle-explorer', label: 'Toggle Explorer Sidebar', hint: 'View', action: () => (showSidebar = !showSidebar) },
     { id: 'toggle-terminal', label: 'Toggle Terminal', hint: 'View', action: () => (showTerminal = !showTerminal) },
     { id: 'toggle-agent', label: 'Toggle Agent Studio', hint: 'View', action: () => (showAgentStudio = !showAgentStudio) },
@@ -208,6 +468,7 @@
     { id: 'tab-figma', label: 'Go to Figma', hint: 'Sidebar', action: () => goToTab('figma') },
     { id: 'tab-craft', label: 'Go to RE Engine', hint: 'Sidebar', keywords: 'craft reverse engineer', action: () => goToTab('craft') },
     { id: 'tab-memory', label: 'Go to Workspace Memory', hint: 'Sidebar', keywords: 'notes remember agent context', action: () => goToTab('memory') },
+    ...(showBleed ? [{ id: 'tab-bleed', label: 'Go to Bleed', hint: 'Sidebar', keywords: 'synthetic design', action: () => goToTab('bleed') }] : []),
     { id: 'save-file', label: 'Save Active File', hint: 'Ctrl+S', action: saveActiveFile },
     { id: 'refresh-workspace', label: 'Refresh Workspace', action: () => loadWorkspace(workspacePath) },
     {
@@ -216,7 +477,7 @@
       hint: 'System',
       action: () => api.revealInFileManager(workspacePath).catch(console.error),
     },
-  ];
+  ]);
 
   function handleGlobalKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -239,14 +500,15 @@
 
     <!-- Workspace Directory Input -->
     <div class="workspace-bar">
-      <span class="folder-icon">📂</span>
+      <span class="folder-icon" title={workspacePath ? `Active workspace: ${workspacePath}` : 'No workspace open'}>📂</span>
       <input
         type="text"
-        bind:value={workspacePath}
-        onkeydown={(e) => e.key === 'Enter' && loadWorkspace(workspacePath)}
+        bind:value={workspaceInput}
+        onkeydown={(e) => e.key === 'Enter' && loadWorkspace(workspaceInput)}
         placeholder="Workspace path..."
+        aria-label="Workspace path to open"
       />
-      <button class="btn-load" onclick={() => loadWorkspace(workspacePath)} disabled={cloneBusy}>Open</button>
+      <button class="btn-load" onclick={() => loadWorkspace(workspaceInput)} disabled={cloneBusy}>Open</button>
       <button
         class="btn-load"
         onclick={openCloneCard}
@@ -331,7 +593,7 @@
     <!-- Left Sidebar: Explorer, Git, Worktrees, DevServers -->
     {#if showSidebar}
       <aside class="sidebar">
-        <div class="sidebar-tabs">
+        <div class="sidebar-tabs" class:with-bleed={showBleed}>
           <button
             class="tab-btn"
             class:active={activeTab === 'files'}
@@ -388,6 +650,11 @@
           >
             Memory
           </button>
+          {#if showBleed}
+            <button class="tab-btn" class:active={activeTab === 'bleed'} onclick={() => goToTab('bleed')} title="Bleed synthetic design">
+              Bleed
+            </button>
+          {/if}
         </div>
 
         <div class="sidebar-content">
@@ -440,30 +707,24 @@
           {:else if activeTab === 'servers'}
             <DevServerPanel
               {workspacePath}
-              onPreviewUrl={(url) => {
-                previewUrl = url;
+              onPreviewServer={(server) => {
+                previewServer = server;
                 showPreview = true;
               }}
             />
           {:else if activeTab === 'figma'}
-            <FigmaPanel
-              onSendPrompt={(p) => {
-                agentPrompt = p;
-                showAgentStudio = true;
-              }}
-            />
+            <FigmaPanel onSendPrompt={stageAgentDraft} />
           {:else if activeTab === 'craft'}
             <CraftPanel
               {workspacePath}
-              onSendPrompt={(p) => {
-                agentPrompt = p;
-                showAgentStudio = true;
-              }}
+              onSendPrompt={stageAgentDraft}
             />
           {:else if activeTab === 'memory'}
             {#key workspacePath}
               <MemoryPanel {workspacePath} />
             {/key}
+          {:else if activeTab === 'bleed' && showBleed}
+            <BleedPanel bind:draft={bleedDraft} />
           {/if}
         </div>
       </aside>
@@ -493,9 +754,9 @@
       <!-- Editor Canvas Area + Preview split -->
       <div class="editor-area">
         <div class="editor-pane">
-          {#if currentTab}
+          {#if currentTab && EditorComponent}
             {#key currentTab.path}
-              <Editor
+              <EditorComponent
                 content={currentTab.content}
                 filePath={currentTab.path}
                 onSave={saveActiveFile}
@@ -519,7 +780,7 @@
 
         {#if showPreview}
           <div class="preview-pane">
-            <PreviewPanel {workspacePath} initialUrl={previewUrl} />
+            <PreviewPanel {workspacePath} requestedServer={previewServer} onReviewBrief={stageReviewBrief} />
           </div>
         {/if}
       </div>
@@ -532,7 +793,15 @@
             <button class="terminal-close" onclick={() => (showTerminal = false)}>✕</button>
           </div>
           <div class="terminal-body">
-            <Terminal cwd={workspacePath} />
+            {#if workspacePath && TerminalComponent}
+              {#key workspacePath}
+                <TerminalComponent cwd={workspacePath} />
+              {/key}
+            {:else if workspacePath}
+              <div class="terminal-placeholder">Loading terminal…</div>
+            {:else}
+              <div class="terminal-placeholder">Open a workspace to start a terminal.</div>
+            {/if}
           </div>
         </div>
       {/if}
@@ -541,7 +810,7 @@
     <!-- Right Sidebar: Agent Studio -->
     {#if showAgentStudio}
       <aside class="agent-panel">
-        <AgentStudio {workspacePath} externalPrompt={agentPrompt} />
+        <AgentStudio {workspacePath} />
       </aside>
     {/if}
   </div>
@@ -740,6 +1009,10 @@
     display: flex;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .sidebar-tabs.with-bleed {
+    overflow-x: auto;
   }
 
   .tab-btn {
@@ -971,6 +1244,12 @@
     overflow: hidden;
   }
 
+  .terminal-placeholder {
+    padding: 12px;
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
   .terminal-close {
     font-size: 10px;
   }
@@ -991,6 +1270,7 @@
     border-radius: 6px;
     font-size: 12px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    pointer-events: none;
     z-index: 999;
   }
 </style>

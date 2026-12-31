@@ -1,7 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { ReviewComment } from './reviewBrief.mjs';
+import type { ReviewRecord } from './reviewPersistence.mjs';
 import type {
   FileEntry,
+  WorkspaceListing,
+  WorkspaceFile,
+  FileSaveResult,
   GitStatus,
   GitBranch,
   GitCommit,
@@ -14,31 +19,45 @@ import type {
   DevServerConfig,
   DevServerLogEvent,
   DevServerStatusEvent,
+  DevServerSnapshot,
+  PtyOutputCursor,
+  PtySnapshot,
+  PtyOutputEvent,
+  PtyExitEvent,
+  PtyWriteErrorEvent,
   AgentProviderInfo,
   AgentModelInfo,
   AgentApprovalRequest,
+  AgentRuntimeSnapshot,
+  CraftRuntimeSnapshot,
   CraftInfo,
   CraftLogEvent,
   CraftStatusEvent,
   PreviewCaptureEvent,
   DbConversation,
-  DbMessage,
+  DbMessagePage,
   MemoryNote,
 } from './types';
 
 export const api = {
   // Workspace
+  openWorkspace: (root: string, maxDepth?: number): Promise<WorkspaceListing> =>
+    invoke('open_workspace', { root, maxDepth }),
+
   listFiles: (root: string, maxDepth?: number): Promise<FileEntry[]> =>
     invoke('list_files', { root, maxDepth }),
 
   readFile: (path: string): Promise<string> =>
     invoke('read_file_content', { path }),
 
-  writeFile: (path: string, content: string): Promise<void> =>
-    invoke('write_file_content', { path, content }),
+  readWorkspaceFile: (workspace: string, path: string): Promise<WorkspaceFile> =>
+    invoke('read_workspace_file', { workspace, path }),
 
-  createEntry: (path: string, isDir: boolean): Promise<void> =>
-    invoke('create_file_or_dir', { path, isDir }),
+  writeFile: (workspace: string, path: string, content: string, expectedContent: string, expectedResolvedPath: string): Promise<FileSaveResult> =>
+    invoke('write_file_content', { workspace, path, content, expectedContent, expectedResolvedPath }),
+
+  createEntry: (workspace: string, path: string, isDir: boolean): Promise<string> =>
+    invoke('create_file_or_dir', { workspace, path, isDir }),
 
   cloneRepository: (url: string, parentDir: string): Promise<string> =>
     invoke('clone_repository', { url, parentDir }),
@@ -112,9 +131,9 @@ export const api = {
     repoPath: string,
     branchName: string,
     worktreeName: string,
-    copySecrets: boolean
+    secretFiles: string[] = []
   ): Promise<CreateWorktreeResult> =>
-    invoke('create_worktree', { repoPath, branchName, worktreeName, copySecrets }),
+    invoke('create_worktree', { repoPath, branchName, worktreeName, secretFiles }),
 
   removeWorktree: (repoPath: string, worktreePath: string, force: boolean): Promise<void> =>
     invoke('remove_worktree', { repoPath, worktreePath, force }),
@@ -135,16 +154,21 @@ export const api = {
   startDevServer: (
     id: string,
     workspacePath: string,
-    command: string,
-    port: number
+    command: string
   ): Promise<void> =>
-    invoke('start_dev_server', { id, workspacePath, command, port }),
+    invoke('start_dev_server', { id, workspacePath, command }),
 
-  stopDevServer: (id: string): Promise<void> =>
-    invoke('stop_dev_server', { id }),
+  stopDevServer: (id: string, workspacePath: string, generation: number): Promise<void> =>
+    invoke('stop_dev_server', { id, workspacePath, generation }),
 
-  getDevServerLogs: (id: string): Promise<string[]> =>
-    invoke('get_dev_server_logs', { id }),
+  getDevServerLogs: (id: string, workspacePath: string): Promise<string[]> =>
+    invoke('get_dev_server_logs', { id, workspacePath }),
+
+  getDevServerSnapshot: (workspacePath: string): Promise<DevServerSnapshot> =>
+    invoke('get_dev_server_snapshot', { workspacePath }),
+
+  listDevServerSnapshots: (): Promise<DevServerSnapshot[]> =>
+    invoke('list_dev_server_snapshots'),
 
   openExternalUrl: (url: string): Promise<void> =>
     invoke('open_external_url', { url }),
@@ -156,23 +180,35 @@ export const api = {
     listen('devserver:status', (event) => callback(event.payload as DevServerStatusEvent)),
 
   // Terminal PTY
-  ptySpawn: (id: string, cwd?: string, cols?: number, rows?: number): Promise<void> =>
-    invoke('pty_spawn', { id, cwd, cols: cols || 80, rows: rows || 24 }),
+  ptySpawn: (id: string, cwd?: string, cols?: number, rows?: number, replaceGeneration?: number): Promise<number> =>
+    invoke('pty_spawn', { id, cwd, cols: cols || 80, rows: rows || 24, replaceGeneration }),
 
-  ptyWrite: (id: string, data: string): Promise<void> =>
-    invoke('pty_write', { id, data }),
+  ptyWrite: (id: string, data: string, generation: number): Promise<void> =>
+    invoke('pty_write', { id, data, generation }),
 
-  ptyResize: (id: string, cols: number, rows: number): Promise<void> =>
-    invoke('pty_resize', { id, cols, rows }),
+  ptyResize: (id: string, cols: number, rows: number, generation: number): Promise<void> =>
+    invoke('pty_resize', { id, cols, rows, generation }),
 
-  ptyKill: (id: string): Promise<void> =>
-    invoke('pty_kill', { id }),
+  ptyKill: (id: string, generation: number): Promise<void> =>
+    invoke('pty_kill', { id, generation }),
 
   listPtySessions: (): Promise<string[]> =>
     invoke('list_pty_sessions'),
 
-  onPtyOutput: (callback: (payload: { id: string; data: string }) => void): Promise<UnlistenFn> =>
-    listen('pty:output', (event) => callback(event.payload as { id: string; data: string })),
+  getPtyOutputCursor: (id: string): Promise<PtyOutputCursor> =>
+    invoke('get_pty_output_cursor', { id }),
+
+  getPtySnapshot: (id: string, afterSequence?: number): Promise<PtySnapshot | null> =>
+    invoke('get_pty_snapshot', { id, afterSequence }),
+
+  onPtyOutput: (callback: (payload: PtyOutputEvent) => void): Promise<UnlistenFn> =>
+    listen('pty:output', (event) => callback(event.payload as PtyOutputEvent)),
+
+  onPtyExit: (callback: (payload: PtyExitEvent) => void): Promise<UnlistenFn> =>
+    listen('pty:exit', (event) => callback(event.payload as PtyExitEvent)),
+
+  onPtyWriteError: (callback: (payload: PtyWriteErrorEvent) => void): Promise<UnlistenFn> =>
+    listen<PtyWriteErrorEvent>('pty:write-error', (event) => callback(event.payload)),
 
   // Agent Studio
   detectProviders: (): Promise<AgentProviderInfo[]> =>
@@ -191,8 +227,15 @@ export const api = {
   ): Promise<void> =>
     invoke('agent_run_prompt', { runId, conversationId, workspace, prompt, provider, model }),
 
-  cancelAgent: (): Promise<void> =>
-    invoke('agent_cancel'),
+  getAgentRuntimeState: (cursor?: {
+    conversation_id: string;
+    run_id: string | null;
+    byte_offset: number;
+  }): Promise<AgentRuntimeSnapshot> =>
+    invoke('agent_get_runtime_state', { cursor }),
+
+  cancelAgent: (runId?: string): Promise<void> =>
+    invoke('agent_cancel', { runId }),
 
   respondApproval: (
     requestId: string,
@@ -202,10 +245,10 @@ export const api = {
     invoke('agent_respond_approval', { requestId, allowed, remember }),
 
   onAgentStream: (
-    callback: (payload: { run_id: string; chunk: string; is_done: boolean }) => void
+    callback: (payload: { run_id: string; conversation_id: string; chunk: string; is_done: boolean }) => void
   ): Promise<UnlistenFn> =>
     listen('agent:stream', (event) =>
-      callback(event.payload as { run_id: string; chunk: string; is_done: boolean })
+      callback(event.payload as { run_id: string; conversation_id: string; chunk: string; is_done: boolean })
     ),
 
   onAgentPlan: (
@@ -234,8 +277,8 @@ export const api = {
   ): Promise<DbConversation> =>
     invoke('db_create_conversation', { id, workspace, title, provider }),
 
-  getMessages: (conversationId: string): Promise<DbMessage[]> =>
-    invoke('db_get_messages', { conversationId }),
+  getMessages: (conversationId: string, before?: number): Promise<DbMessagePage> =>
+    invoke('db_get_messages', { conversationId, before }),
 
   saveMessage: (
     id: string,
@@ -254,6 +297,12 @@ export const api = {
   setSetting: (key: string, value: string): Promise<void> =>
     invoke('db_set_setting', { key, value }),
 
+  getReviewSetting: (key: string): Promise<ReviewRecord> =>
+    invoke('db_get_review_setting', { key }),
+
+  compareAndSwapReviewSetting: (key: string, expectedRevision: number, comments: ReviewComment[]): Promise<boolean> =>
+    invoke('db_compare_and_swap_review_setting', { key, expectedRevision, comments }),
+
   getRecentWorkspaces: (): Promise<string[]> =>
     invoke('db_get_recent_workspaces'),
 
@@ -270,6 +319,9 @@ export const api = {
   craftToolStop: (id: string): Promise<void> =>
     invoke('craft_tool_stop', { id }),
 
+  getCraftRuntimeSnapshot: (): Promise<CraftRuntimeSnapshot> =>
+    invoke('craft_runtime_snapshot'),
+
   craftListCommands: (): Promise<string[]> =>
     invoke('craft_list_commands'),
 
@@ -280,8 +332,11 @@ export const api = {
     listen('craft:status', (event) => callback(event.payload as CraftStatusEvent)),
 
   // Preview capture (craft-anything MCP session)
-  previewCapture: (url: string, workspace: string): Promise<void> =>
-    invoke('preview_capture', { url, workspace }),
+  previewCapture: (requestId: string, url: string, workspace: string): Promise<void> =>
+    invoke('preview_capture', { requestId, url, workspace }),
+
+  cancelPreviewCapture: (requestId: string): Promise<void> =>
+    invoke('cancel_preview_capture', { requestId }),
 
   onPreviewCapture: (callback: (payload: PreviewCaptureEvent) => void): Promise<UnlistenFn> =>
     listen('preview:capture', (event) => callback(event.payload as PreviewCaptureEvent)),

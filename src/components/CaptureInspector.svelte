@@ -1,10 +1,20 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { api } from '../lib/api';
+  import { reviewComments } from '../lib/reviewComments';
+  import type { PendingReview } from '../lib/reviewPersistence.mjs';
+  import {
+    reviewPageOrigin, serializeReviewBrief, type ReviewComment,
+  } from '../lib/reviewBrief.mjs';
 
   let {
-    captureDir = '',
+    workspacePath,
+    captureId,
+    onReviewBrief,
   }: {
-    captureDir: string;
+    workspacePath: string;
+    captureId: string;
+    onReviewBrief: (workspace: string, brief: string) => void;
   } = $props();
 
   // Mirrors craft-anything's clean-room capture.json schema
@@ -142,12 +152,25 @@
     );
   }
 
-  type Tab = 'overview' | 'tokens' | 'structure' | 'outline';
+  type Tab = 'overview' | 'tokens' | 'structure' | 'outline' | 'review';
 
   let data = $state<CaptureJson | null>(null);
   let error = $state<string | null>(null);
   let tab = $state<Tab>('overview');
   let outlineLimit = $state(80);
+  let anchorIndex = $state<number | null>(null);
+  let commentDraft = $state('');
+  let commentInput = $state<HTMLTextAreaElement>();
+  let comments = $state.raw<ReviewComment[] | null>(null);
+  let selectedIds = $state<Set<string>>(new Set());
+  let reviewLoad = $state(0);
+  let loadFailed = $state(false);
+  let pendingReview = $state.raw<PendingReview | null>(null);
+  let commentAdded = $state(false);
+  let copied = $state(false);
+  let manualBrief = $state('');
+  let manualInput = $state<HTMLTextAreaElement>();
+  const brief = $derived(serializeReviewBrief(comments ?? [], selectedIds));
 
   const DESIGN_SECTIONS: { key: string; label: string; swatch: boolean }[] = [
     { key: 'fonts', label: 'Fonts', swatch: false },
@@ -162,20 +185,22 @@
   ];
 
   $effect(() => {
-    const dir = captureDir;
+    const workspace = workspacePath;
+    const capture = captureId;
     let isCurrent = true;
 
     data = null;
     error = null;
+    anchorIndex = null;
+    commentDraft = '';
+    commentAdded = false;
 
-    if (dir) {
-      tab = 'overview';
-      outlineLimit = 80;
+    if (workspace && /^\d+$/.test(capture)) {
       api
-        .readFile(`${dir.replace(/\/$/, '')}/capture.json`)
-        .then((raw) => {
+        .readWorkspaceFile(workspace, `.rednow/captures/${capture}/capture.json`)
+        .then(({ content }) => {
           if (!isCurrent) return;
-          const parsed: unknown = JSON.parse(raw);
+          const parsed: unknown = JSON.parse(content);
           if (!isCaptureJson(parsed)) {
             throw new Error('capture.json has an invalid format');
           }
@@ -192,19 +217,148 @@
     };
   });
 
+  $effect(() => {
+    const workspace = workspacePath;
+    const capture = captureId;
+    const request = reviewLoad;
+    let isCurrent = true;
+    let saveCompleted = false;
+    comments = null;
+    loadFailed = false;
+
+    const unsubscribe = reviewComments.subscribe(workspace, capture, (pending, saved) => {
+      pendingReview = pending;
+      if (saved) {
+        saveCompleted = true;
+        showComments(saved.comments);
+        if (saved.change.kind === 'add') commentAdded = true;
+      }
+    });
+    void reviewComments.load(workspace, capture)
+      .then(({ comments: loaded }) => {
+        if (isCurrent && request === reviewLoad && !saveCompleted) showComments(loaded);
+      })
+      .catch(() => {
+        if (isCurrent && request === reviewLoad && !saveCompleted) loadFailed = true;
+      });
+    return () => {
+      isCurrent = false;
+      unsubscribe();
+    };
+  });
+
+  function showComments(loaded: ReviewComment[]) {
+    const previouslyOpen = new Set(comments?.filter((item) => item.status === 'open').map((item) => item.id));
+    selectedIds = new Set(loaded
+      .filter((item) => item.status === 'open' && (!previouslyOpen.has(item.id) || selectedIds.has(item.id)))
+      .map((item) => item.id));
+    comments = loaded;
+    loadFailed = false;
+    copied = false;
+    manualBrief = '';
+  }
+
+  async function selectAnchor(index: number) {
+    if (pendingReview) return;
+    commentAdded = false;
+    anchorIndex = index;
+    await tick();
+    commentInput?.focus();
+  }
+
+  function addComment(event: SubmitEvent) {
+    event.preventDefault();
+    const text = commentDraft.trim();
+    if (!text || !data || !comments || anchorIndex === null || pendingReview) return;
+    const entry = data.outline[anchorIndex];
+    commentAdded = false;
+    const item: ReviewComment = {
+      id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      workspace: workspacePath,
+      capture: captureId,
+      origin: reviewPageOrigin(data.url),
+      viewport: { ...data.viewport },
+      element: { tag: entry.tag, depth: entry.depth },
+      index: anchorIndex,
+      box: { ...entry.box },
+      comment: text,
+      status: 'open',
+    };
+    void reviewComments.save(workspacePath, captureId, { kind: 'add', item });
+    commentDraft = '';
+  }
+
+  function selectComment(id: string, selected: boolean) {
+    const next = new Set(selectedIds);
+    if (selected) next.add(id);
+    else next.delete(id);
+    selectedIds = next;
+    copied = false;
+    manualBrief = '';
+  }
+
+  function toggleResolved(item: ReviewComment) {
+    if (!comments || pendingReview) return;
+    const status = item.status === 'open' ? 'resolved' : 'open';
+    void reviewComments.save(workspacePath, captureId, { kind: 'status', item, status });
+  }
+
+  function discardPendingReview() {
+    reviewComments.discard(workspacePath, captureId);
+    reviewLoad++;
+  }
+
+  async function copyBrief() {
+    const text = brief;
+    if (!text) return;
+    copied = false;
+    manualBrief = '';
+    try {
+      await navigator.clipboard.writeText(text);
+      if (text === brief) copied = true;
+    } catch {
+      if (text !== brief) return;
+      manualBrief = text;
+      await tick();
+      manualInput?.select();
+    }
+  }
+
   function counts(list: FreqItem[] | undefined, n = 8): FreqItem[] {
     return (list || []).slice(0, n);
   }
 </script>
 
 <div class="inspector">
+  {#if pendingReview}
+    {@const change = pendingReview.change}
+    <div class="review-pending">
+      {#if pendingReview.state === 'saving'}
+        <span role="status">Saving review change...</span>
+      {:else}
+        <div class="review-error" role="alert">
+          {pendingReview.state === 'conflict'
+            ? 'Comments changed in another window. Your change was not saved.'
+            : 'Could not confirm that your review change was saved.'}
+        </div>
+        <p class="review-text">
+          {change.kind === 'add' ? 'Draft' : change.status === 'resolved' ? 'Resolve' : 'Reopen'}:
+          {change.item.comment}
+        </p>
+        <div class="review-actions">
+          <button onclick={() => reviewComments.retry(workspacePath, captureId)}>Retry Save</button>
+          <button onclick={discardPendingReview}>Discard Pending Change</button>
+        </div>
+      {/if}
+    </div>
+  {/if}
   {#if error}
     <div class="inspector-error">{error}</div>
   {:else if !data}
     <div class="inspector-loading">Reading capture…</div>
   {:else}
     <div class="inspector-tabs" role="tablist" aria-label="Capture inspector">
-      {#each [['overview', 'Overview'], ['tokens', 'Tokens'], ['structure', 'Structure'], ['outline', 'Outline']] as [t, label]}
+      {#each [['overview', 'Overview'], ['tokens', 'Tokens'], ['structure', 'Structure'], ['outline', 'Outline'], ['review', `Review${comments?.length ? ` (${comments.length})` : ''}`]] as [t, label]}
         <button
           role="tab"
           aria-selected={tab === t}
@@ -285,12 +439,42 @@
 
       {:else if tab === 'outline'}
         <div class="outline-list">
-          {#each data.outline.slice(0, outlineLimit) as o}
-            <div class="outline-row" style="padding-left: {8 + Math.max(0, o.depth) * 12}px">
+          {#each data.outline.slice(0, outlineLimit) as o, index}
+            <button
+              class="outline-row"
+              class:anchored={anchorIndex === index}
+              style:padding-left={`${8 + Math.min(6, Math.max(0, o.depth)) * 8}px`}
+              aria-pressed={anchorIndex === index}
+              aria-label={`Comment on ${o.tag}${o.text ? `: ${o.text}` : ''} (outline index ${index})`}
+              disabled={!!pendingReview}
+              onclick={() => selectAnchor(index)}
+            >
               <span class="block-tag">{o.tag}</span>
               <span class="outline-text">{o.text || ''}</span>
               <span class="outline-meta mono">{o.font} · {o.color}</span>
-            </div>
+            </button>
+            {#if anchorIndex === index}
+              <form class="review-editor" onsubmit={addComment}>
+                <label>
+                  Requested change
+                  <textarea bind:this={commentInput} bind:value={commentDraft} rows="3" disabled={!!pendingReview}></textarea>
+                </label>
+                <div class="review-actions">
+                  <button disabled={!comments || !commentDraft.trim() || !!pendingReview}>Add Comment</button>
+                  {#if commentAdded}
+                    <span role="status">Comment added.</span>
+                  {/if}
+                </div>
+                {#if loadFailed}
+                  <p class="review-error" role="alert">Could not load review comments.</p>
+                  <button type="button" onclick={() => reviewLoad++}>Retry</button>
+                {:else if !comments}
+                  <span role="status">Loading review comments...</span>
+                {/if}
+              </form>
+            {/if}
+          {:else}
+            <p class="review-muted">No outline elements captured.</p>
           {/each}
           {#if data.outline.length > outlineLimit}
             <button class="show-more" onclick={() => (outlineLimit += 120)}>
@@ -298,6 +482,58 @@
             </button>
           {/if}
         </div>
+      {:else if tab === 'review'}
+        {#if loadFailed}
+          <p class="review-error" role="alert">Could not load review comments.</p>
+          <button class="review-command" onclick={() => reviewLoad++}>Retry</button>
+        {:else if !comments}
+          <p class="review-muted" role="status">Loading review comments...</p>
+        {:else if !comments.length}
+          <p class="review-muted">No review comments for this capture.</p>
+        {:else}
+          <div class="review-actions">
+            <button disabled={!brief || !!pendingReview} onclick={copyBrief}>Copy Review Brief</button>
+            <button disabled={!brief || !!pendingReview} onclick={() => onReviewBrief(workspacePath, brief)}>
+              Send to Agent Studio
+            </button>
+          </div>
+          {#if copied}
+            <p role="status">Review brief copied.</p>
+          {/if}
+          {#if manualBrief}
+            <label class="review-editor">
+              Clipboard unavailable
+              <textarea bind:this={manualInput} value={manualBrief} rows="6" readonly></textarea>
+            </label>
+          {/if}
+          <ul class="review-list">
+            {#each comments as item (item.id)}
+              <li>
+                <div class="review-actions">
+                  {#if item.status === 'open'}
+                    <label class="include-comment">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(item.id)}
+                        disabled={!!pendingReview}
+                        aria-label={`Include ${item.element.tag} #${item.index}: ${item.comment.slice(0, 100)}`}
+                        onchange={(event) => selectComment(item.id, event.currentTarget.checked)}
+                      />
+                      Include <span class="mono">{item.element.tag} #{item.index}</span>
+                    </label>
+                  {:else}
+                    <span class="review-muted">Resolved</span>
+                    <span class="mono">{item.element.tag} #{item.index}</span>
+                  {/if}
+                  <button disabled={!!pendingReview} onclick={() => toggleResolved(item)}>
+                    {item.status === 'open' ? 'Resolve' : 'Reopen'}
+                  </button>
+                </div>
+                <p class="review-text">{item.comment}</p>
+              </li>
+            {/each}
+          </ul>
+        {/if}
       {/if}
     </div>
   {/if}
@@ -327,6 +563,7 @@
 
   .inspector-tabs {
     display: flex;
+    flex-wrap: wrap;
     gap: 2px;
     padding: 4px 8px;
     background: var(--bg-surface);
@@ -527,7 +764,98 @@
   }
 
   .outline-meta {
-    flex-shrink: 0;
+    max-width: 35%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .outline-row {
+    width: 100%;
+    text-align: left;
+    border-radius: 4px;
+  }
+
+  .outline-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .outline-row.anchored {
+    background: var(--bg-active);
+  }
+
+  .review-editor {
+    display: block;
+    margin: 6px 0 10px;
+    padding: 8px;
+    border-left: 2px solid var(--border-strong);
+  }
+
+  .review-editor textarea {
+    display: block;
+    width: 100%;
+    margin: 4px 0 6px;
+    padding: 6px 8px;
+    resize: vertical;
+  }
+
+  .review-actions,
+  .include-comment {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .review-actions button,
+  .review-editor button,
+  .review-command {
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: var(--bg-hover);
+    color: var(--text-main);
+  }
+
+  .review-actions button:disabled {
+    opacity: 0.5;
+  }
+
+  .review-list {
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .review-pending {
+    overflow: auto;
+    max-height: 40%;
+    padding: 8px 12px;
+    font-size: 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .review-pending .review-actions {
+    margin-top: 6px;
+  }
+
+  .review-list li {
+    border-top: 1px solid var(--border-subtle);
+    padding: 8px 0;
+  }
+
+  .review-text {
+    margin: 6px 0 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .review-muted {
+    color: var(--text-muted);
+  }
+
+  .review-error {
+    color: var(--red);
   }
 
   .show-more {

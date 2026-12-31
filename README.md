@@ -92,5 +92,5 @@ automated end-to-end tests.
 
 ## License
 
-No license has been chosen yet. Until one is added, the default is
-all rights reserved.
+Rednow is licensed under the [Apache License 2.0](LICENSE).
+Third-party dependencies retain their own licenses.

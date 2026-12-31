@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -79,29 +79,47 @@ pub fn list_worktrees(repo_path: String) -> Result<Vec<WorktreeInfo>, String> {
     Ok(worktrees)
 }
 
+const SECRET_NAMES: [&str; 5] = [
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.test",
+    ".env.production",
+];
+
 #[tauri::command]
 pub fn list_secret_candidates(repo_path: String) -> Result<Vec<String>, String> {
-    let p = Path::new(&repo_path);
-    if !p.exists() {
-        return Ok(Vec::new());
+    let repo = Path::new(&repo_path);
+    Ok(SECRET_NAMES
+        .iter()
+        .filter(|&&name| repo.join(name).is_file())
+        .map(|&name| name.to_string())
+        .collect())
+}
+
+fn copy_secret(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if !source.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Secret file not found",
+        ));
     }
-
-    let secret_names = [
-        ".env",
-        ".env.local",
-        ".env.development",
-        ".env.test",
-        ".env.production",
-    ];
-
-    let mut found = Vec::new();
-    for name in &secret_names {
-        if p.join(name).is_file() {
-            found.push(name.to_string());
-        }
+    let mut source = File::open(source)?;
+    let mut options = OpenOptions::new();
+    // Do not overwrite files or follow destination symlinks from the checkout.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-
-    Ok(found)
+    let mut output = options.open(destination)?;
+    if let Err(error) = std::io::copy(&mut source, &mut output) {
+        drop(output);
+        let _ = fs::remove_file(destination);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -109,8 +127,15 @@ pub fn create_worktree(
     repo_path: String,
     branch_name: String,
     worktree_name: String,
-    copy_secrets: bool,
+    secret_files: Option<Vec<String>>,
 ) -> Result<CreateWorktreeResult, String> {
+    let selected = secret_files.unwrap_or_default();
+    if selected
+        .iter()
+        .any(|name| !SECRET_NAMES.contains(&name.as_str()))
+    {
+        return Err("Unknown worktree secret file selected".to_string());
+    }
     let repo_dir = PathBuf::from(&repo_path);
     let target_dir = repo_dir
         .join(".rednow")
@@ -147,18 +172,12 @@ pub fn create_worktree(
         return Err(format!("Git worktree add error: {}", err));
     }
 
-    let mut copied_secrets = Vec::new();
-    if copy_secrets {
-        if let Ok(candidates) = list_secret_candidates(repo_path.clone()) {
-            for sec in candidates {
-                let src = repo_dir.join(&sec);
-                let dst = target_dir.join(&sec);
-                if src.exists() && fs::copy(&src, &dst).is_ok() {
-                    copied_secrets.push(sec);
-                }
-            }
-        }
-    }
+    let copied_secrets = SECRET_NAMES
+        .iter()
+        .filter(|&&name| selected.iter().any(|file| file.as_str() == name))
+        .filter(|&&name| copy_secret(&repo_dir.join(name), &target_dir.join(name)).is_ok())
+        .map(|&name| name.to_string())
+        .collect();
 
     let worktree_info = WorktreeInfo {
         path: target_dir.to_string_lossy().to_string(),
@@ -391,6 +410,50 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         output
+    }
+
+    #[test]
+    fn worktree_secrets_are_opt_in_by_file_for_each_destination() {
+        let repo = TestRepo::new();
+        fs::write(repo.0.join(".env"), "test fixture\n").unwrap();
+        fs::write(repo.0.join(".env.production"), "unselected fixture\n").unwrap();
+
+        let selected = create_worktree(
+            repo.path_string(),
+            "selected-secrets".into(),
+            "selected-secrets".into(),
+            Some(vec![".env".into()]),
+        )
+        .unwrap();
+        let path = Path::new(&selected.worktree.path);
+        assert_eq!(selected.copied_secrets, [".env"]);
+        assert_eq!(
+            fs::read_to_string(path.join(".env")).unwrap(),
+            "test fixture\n"
+        );
+        assert!(!path.join(".env.production").exists());
+
+        for (name, files) in [("omitted-secrets", None), ("empty-secrets", Some(vec![]))] {
+            let result =
+                create_worktree(repo.path_string(), name.into(), name.into(), files).unwrap();
+            let path = Path::new(&result.worktree.path);
+            assert!(result.copied_secrets.is_empty());
+            assert!(!path.join(".env").exists());
+            assert!(!path.join(".env.production").exists());
+        }
+    }
+
+    #[test]
+    fn worktree_secret_selection_rejects_non_candidate_paths() {
+        let repo = TestRepo::new();
+        let result = create_worktree(
+            repo.path_string(),
+            "invalid-secrets".into(),
+            "invalid-secrets".into(),
+            Some(vec!["../.env".into()]),
+        );
+        assert!(result.is_err());
+        assert!(!repo.0.join(".rednow/worktrees/invalid-secrets").exists());
     }
 
     #[test]

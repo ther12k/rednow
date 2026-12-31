@@ -8,10 +8,18 @@ import type { PreviewCaptureEvent } from './types';
  */
 export const captureState = $state<{
   requestWorkspace: string | null;
+  requestId: string | null;
+  accepted: boolean;
+  cancelling: boolean;
+  cancelError: string | null;
   lastEvent: PreviewCaptureEvent | null;
   inspectDir: string;
 }>({
   requestWorkspace: null,
+  requestId: null,
+  accepted: false,
+  cancelling: false,
+  cancelError: null,
   lastEvent: null,
   inspectDir: '',
 });
@@ -26,14 +34,18 @@ export function startCaptureTracking(
   if (unlisten) return;
   void listen((payload) => {
     const ownerWorkspace = captureState.requestWorkspace;
-    if (!ownerWorkspace || payload.workspace !== ownerWorkspace) return;
+    if (!ownerWorkspace || payload.workspace !== ownerWorkspace || payload.request_id !== captureState.requestId) return;
 
     captureState.lastEvent = payload;
     if (payload.stage === 'done' && payload.directory) {
       captureState.inspectDir = payload.directory;
     }
-    if (payload.stage === 'done' || payload.stage === 'error') {
+    if (payload.stage !== 'running') {
       captureState.requestWorkspace = null;
+      captureState.requestId = null;
+      captureState.accepted = false;
+      captureState.cancelling = false;
+      captureState.cancelError = null;
     }
   }).then((stop) => {
     unlisten = stop;

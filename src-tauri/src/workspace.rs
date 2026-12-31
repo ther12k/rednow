@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static CLONE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct FileEntry {
@@ -80,14 +84,82 @@ pub fn scan_dir(dir: &Path, depth: usize, max_depth: usize) -> Vec<FileEntry> {
     entries
 }
 
+fn workspace_root(path: &str) -> Result<PathBuf, String> {
+    let root =
+        fs::canonicalize(path).map_err(|e| format!("Cannot open workspace {}: {}", path, e))?;
+    if !root.is_dir() {
+        return Err(format!("Workspace is not a directory: {}", path));
+    }
+    fs::read_dir(&root).map_err(|e| format!("Cannot read workspace {}: {}", path, e))?;
+    Ok(root)
+}
+
+// Windows canonicalization uses extended-length paths, which many CLI tools do
+// not accept. Keep their normal absolute spelling when passing the root to UI.
+fn workspace_display_path(path: &Path) -> String {
+    let value = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", unc);
+        }
+        if let Some(normal) = value.strip_prefix(r"\\?\") {
+            return normal.to_string();
+        }
+    }
+    value
+}
+
+fn resolved_file_token(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .ok_or("Cannot edit a file whose resolved path is not valid Unicode")?;
+    Ok(workspace_display_path(path))
+}
+
+fn existing_workspace_file(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let resolved = fs::canonicalize(&candidate)
+        .map_err(|e| format!("Cannot access file {}: {}", candidate.display(), e))?;
+    if !resolved.starts_with(root) || !resolved.is_file() {
+        return Err(format!(
+            "File is not inside the workspace: {}",
+            candidate.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceListing {
+    path: String,
+    files: Vec<FileEntry>,
+}
+
+#[tauri::command(async)]
+pub fn open_workspace(
+    db: tauri::State<crate::db::DbState>,
+    root: String,
+    max_depth: Option<usize>,
+) -> Result<WorkspaceListing, String> {
+    let path = workspace_root(&root)?;
+    let display_path = workspace_display_path(&path);
+    if path.to_str().is_some() {
+        crate::db::migrate_workspace_history(&db, &path, &display_path)?;
+    }
+    Ok(WorkspaceListing {
+        path: display_path,
+        files: scan_dir(&path, 0, max_depth.unwrap_or(4)),
+    })
+}
+
 #[tauri::command]
 pub fn list_files(root: String, max_depth: Option<usize>) -> Result<Vec<FileEntry>, String> {
-    let path = PathBuf::from(&root);
-    if !path.exists() {
-        return Err(format!("Path does not exist: {}", root));
-    }
-    let depth_limit = max_depth.unwrap_or(4);
-    Ok(scan_dir(&path, 0, depth_limit))
+    let path = workspace_root(&root)?;
+    Ok(scan_dir(&path, 0, max_depth.unwrap_or(4)))
 }
 
 #[tauri::command]
@@ -95,28 +167,419 @@ pub fn read_file_content(path: String) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("Failed to read file {}: {}", path, e))
 }
 
-#[tauri::command]
-pub fn write_file_content(path: String, content: String) -> Result<(), String> {
-    if let Some(parent) = Path::new(&path).parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::write(&path, content).map_err(|e| format!("Failed to write file {}: {}", path, e))
+#[derive(Debug, Serialize)]
+pub struct WorkspaceFile {
+    content: String,
+    resolved_path: String,
 }
 
 #[tauri::command]
-pub fn create_file_or_dir(path: String, is_dir: bool) -> Result<(), String> {
-    let p = Path::new(&path);
-    if is_dir {
-        fs::create_dir_all(p).map_err(|e| e.to_string())?;
-    } else {
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+pub fn read_workspace_file(workspace: String, path: String) -> Result<WorkspaceFile, String> {
+    let root = workspace_root(&workspace)?;
+    let file = existing_workspace_file(&root, Path::new(&path))?;
+    let resolved_path = resolved_file_token(&file)?;
+    let content =
+        fs::read_to_string(&file).map_err(|e| format!("Failed to read file {}: {}", path, e))?;
+    Ok(WorkspaceFile {
+        content,
+        resolved_path,
+    })
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FileSaveResult {
+    Saved,
+    Conflict { current_content: String },
+}
+
+struct TemporarySave(Option<PathBuf>);
+
+impl Drop for TemporarySave {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
         }
-        fs::write(p, "").map_err(|e| e.to_string())?;
     }
-    Ok(())
+}
+
+fn prepare_temporary_save(parent: &Path) -> Result<(fs::File, TemporarySave), String> {
+    for _ in 0..100 {
+        let id = SAVE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".rednow-save-{}-{}.tmp", std::process::id(), id));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((file, TemporarySave(Some(path)))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Cannot create temporary save file: {}", error)),
+        }
+    }
+    Err("Cannot allocate a temporary save file".to_string())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type ExtendedAttributes = Option<std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>>;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn filesystem_lacks_xattrs(error: &std::io::Error) -> bool {
+    error
+        .raw_os_error()
+        .is_some_and(|code| code == libc::ENOTSUP || code == libc::EOPNOTSUPP)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_xattr_data(
+    mut read: impl FnMut(*mut libc::c_void, usize) -> libc::ssize_t,
+) -> std::io::Result<Vec<u8>> {
+    for _ in 0..4 {
+        let size = read(std::ptr::null_mut(), 0);
+        if size < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let size = size as usize;
+        if size > 16 * 1024 * 1024 {
+            return Err(std::io::Error::other(
+                "Extended attribute data exceeds the 16 MiB save limit",
+            ));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut data = vec![0; size];
+        let count = read(data.as_mut_ptr().cast(), data.len());
+        if count >= 0 && (count as usize) <= data.len() {
+            data.truncate(count as usize);
+            return Ok(data);
+        }
+        if count >= 0 {
+            return Err(std::io::Error::other("Invalid extended attribute size"));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ERANGE) {
+            return Err(error);
+        }
+    }
+    Err(std::io::Error::other(
+        "Extended attributes changed repeatedly",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn xattr_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid attribute name")
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn get_extended_attribute(file: &fs::File, name: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    let name = xattr_name(name)?;
+    read_xattr_data(|buffer, size| {
+        // SAFETY: the file and name remain valid, and buffer is null for a size
+        // query or points to size writable bytes for the duration of the call.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), buffer, size)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), buffer, size, 0, 0)
+            }
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn set_extended_attribute(
+    file: &fs::File,
+    name: &std::ffi::OsStr,
+    value: &[u8],
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let name = xattr_name(name)?;
+    // SAFETY: the file, name, and value are valid for the duration of the call.
+    let result = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        }
+    };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_extended_attribute(file: &fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let name = xattr_name(name)?;
+    // SAFETY: the file and name are valid for the duration of the call.
+    let result = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            libc::fremovexattr(file.as_raw_fd(), name.as_ptr())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::fremovexattr(file.as_raw_fd(), name.as_ptr(), 0)
+        }
+    };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn extended_attributes(file: &fs::File) -> Result<ExtendedAttributes, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    let names = read_xattr_data(|buffer, size| {
+        // SAFETY: the file remains valid and buffer is null for a size query or
+        // points to size writable bytes for the duration of the call.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                libc::flistxattr(file.as_raw_fd(), buffer.cast(), size)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::flistxattr(file.as_raw_fd(), buffer.cast(), size, 0)
+            }
+        }
+    });
+    let names = match names {
+        Ok(names) => names,
+        Err(error) if filesystem_lacks_xattrs(&error) => return Ok(None),
+        Err(error) => return Err(format!("Cannot inspect extended attributes: {}", error)),
+    };
+    if !names.is_empty() && names.last() != Some(&0) {
+        return Err("Invalid extended attribute list".to_string());
+    }
+    let mut attributes = std::collections::BTreeMap::new();
+    for name in names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let name = std::ffi::OsString::from_vec(name.to_vec());
+        let value = get_extended_attribute(file, &name)
+            .map_err(|error| format!("Cannot read extended attribute {:?}: {}", name, error))?;
+        attributes.insert(name, value);
+    }
+    Ok(Some(attributes))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preserve_extended_attributes(
+    source: &fs::File,
+    temporary: &fs::File,
+) -> Result<ExtendedAttributes, String> {
+    let original = extended_attributes(source)?;
+    let inherited = extended_attributes(temporary)?;
+    match (&original, &inherited) {
+        (None, None) => return Ok(original),
+        (Some(original), Some(inherited)) => {
+            for name in inherited
+                .keys()
+                .filter(|name| !original.contains_key(*name))
+            {
+                remove_extended_attribute(temporary, name).map_err(|error| {
+                    format!(
+                        "Cannot remove inherited extended attribute {:?}: {}",
+                        name, error
+                    )
+                })?;
+            }
+            for (name, value) in original {
+                if inherited.get(name) != Some(value) {
+                    set_extended_attribute(temporary, name, value).map_err(|error| {
+                        format!("Cannot preserve extended attribute {:?}: {}", name, error)
+                    })?;
+                }
+            }
+        }
+        _ => return Err("Cannot preserve extended attributes across filesystems".to_string()),
+    }
+    if extended_attributes(temporary)? != original {
+        return Err("Extended attributes could not be preserved".to_string());
+    }
+    Ok(original)
+}
+
+#[tauri::command]
+pub fn write_file_content(
+    workspace: String,
+    path: String,
+    content: String,
+    expected_content: String,
+    expected_resolved_path: String,
+) -> Result<FileSaveResult, String> {
+    let _guard = SAVE_LOCK
+        .lock()
+        .map_err(|_| "File save lock is unavailable")?;
+    let root = workspace_root(&workspace)?;
+    let file = existing_workspace_file(&root, Path::new(&path))?;
+    if resolved_file_token(&file)? != expected_resolved_path {
+        return Err("File target changed since opening; copy your edits and reopen it".to_string());
+    }
+    let mut source = fs::File::open(&file).map_err(|e| format!("Cannot read {}: {}", path, e))?;
+    let mut current = String::new();
+    source
+        .read_to_string(&mut current)
+        .map_err(|e| format!("Cannot read {}: {}", path, e))?;
+    if current != expected_content {
+        return Ok(FileSaveResult::Conflict {
+            current_content: current,
+        });
+    }
+
+    // Do not bypass a read-only file merely because its directory is writable.
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .map_err(|e| format!("Cannot write {}: {}", path, e))?;
+    let metadata = source.metadata().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err("Cannot atomically save a file with multiple hard links".to_string());
+        }
+    }
+    let permissions = metadata.permissions();
+    let parent = file.parent().ok_or("File has no parent directory")?;
+    let (mut temporary, mut temporary_path) = prepare_temporary_save(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let temporary_metadata = temporary.metadata().map_err(|e| e.to_string())?;
+        if metadata.uid() != temporary_metadata.uid() || metadata.gid() != temporary_metadata.gid()
+        {
+            return Err("Cannot atomically save without changing file ownership".to_string());
+        }
+    }
+    temporary
+        .write_all(content.as_bytes())
+        .map_err(|e| format!("Cannot write temporary file: {}", e))?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let original_attributes = preserve_extended_attributes(&source, &temporary)?;
+    temporary
+        .set_permissions(permissions)
+        .map_err(|e| format!("Cannot preserve file permissions: {}", e))?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if extended_attributes(&temporary)? != original_attributes {
+        return Err("File permissions changed the preserved extended attributes".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let temporary_metadata = temporary.metadata().map_err(|e| e.to_string())?;
+        if temporary_metadata.mode() & 0o7777 != metadata.mode() & 0o7777 {
+            return Err("Cannot preserve file permissions".to_string());
+        }
+    }
+    temporary
+        .sync_all()
+        .map_err(|e| format!("Cannot sync temporary file: {}", e))?;
+    drop(temporary);
+
+    // Recheck after writing the temporary file. This detects changes made
+    // during preparation, although another process can still race the rename.
+    if existing_workspace_file(&root, Path::new(&path))? != file {
+        return Err("File path changed while saving; save again after reviewing it".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current_metadata = fs::metadata(&file).map_err(|e| e.to_string())?;
+        if current_metadata.dev() != metadata.dev()
+            || current_metadata.ino() != metadata.ino()
+            || current_metadata.uid() != metadata.uid()
+            || current_metadata.gid() != metadata.gid()
+            || current_metadata.nlink() != metadata.nlink()
+            || current_metadata.mode() != metadata.mode()
+        {
+            return Err("File identity or permissions changed while saving; reopen it".to_string());
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if extended_attributes(&source)? != original_attributes {
+        return Err("File extended attributes changed while saving; save again".to_string());
+    }
+    let current = fs::read_to_string(&file).map_err(|e| format!("Cannot read {}: {}", path, e))?;
+    if current != expected_content {
+        return Ok(FileSaveResult::Conflict {
+            current_content: current,
+        });
+    }
+    let temp_file = temporary_path
+        .0
+        .as_ref()
+        .ok_or("Temporary save file is unavailable")?;
+    fs::rename(temp_file, &file).map_err(|e| format!("Cannot replace {}: {}", path, e))?;
+    temporary_path.0 = None;
+    Ok(FileSaveResult::Saved)
+}
+
+#[tauri::command]
+pub fn create_file_or_dir(workspace: String, path: String, is_dir: bool) -> Result<String, String> {
+    let root = workspace_root(&workspace)?;
+    let relative = Path::new(&path);
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err("Enter a relative path inside the workspace".to_string());
+    }
+    let target = root.join(relative);
+    let parent = target.parent().ok_or("Entry has no parent directory")?;
+    let parent = fs::canonicalize(parent)
+        .map_err(|e| format!("Parent directory does not exist or is inaccessible: {}", e))?;
+    if !parent.starts_with(&root) || !parent.is_dir() {
+        return Err("Parent directory is not inside the workspace".to_string());
+    }
+    let name = target.file_name().ok_or("Entry has no name")?;
+    let target = parent.join(name);
+    if is_dir {
+        fs::create_dir(&target).map_err(|e| format!("Cannot create directory: {}", e))?;
+    } else {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| format!("Cannot create file: {}", e))?;
+    }
+    Ok(workspace_display_path(&target))
 }
 
 #[tauri::command]
@@ -488,6 +951,30 @@ mod clone_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod xattr {
+        use std::ffi::OsStr;
+        use std::fs::File;
+        use std::io;
+        use std::path::Path;
+
+        pub fn set(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+            super::set_extended_attribute(&File::open(path)?, OsStr::new(name), value)
+        }
+
+        pub fn get(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+            let file = File::open(path)?;
+            match super::get_extended_attribute(&file, OsStr::new(name)) {
+                Ok(value) => Ok(Some(value)),
+                #[cfg(target_os = "linux")]
+                Err(error) if error.raw_os_error() == Some(libc::ENODATA) => Ok(None),
+                #[cfg(target_os = "macos")]
+                Err(error) if error.raw_os_error() == Some(libc::ENOATTR) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TestDir(PathBuf);
@@ -632,6 +1119,358 @@ mod clone_tests {
             leftovers.is_empty(),
             "probe must not leave files behind: {:?}",
             leftovers
+        );
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn resolved(path: &Path) -> String {
+        workspace_display_path(&fs::canonicalize(path).unwrap())
+    }
+
+    #[test]
+    fn opening_a_file_as_a_workspace_is_rejected() {
+        let workspace = TestDir::new();
+        let file = workspace.0.join("file.txt");
+        fs::write(&file, "keep").unwrap();
+        assert!(workspace_root(&text(&file)).is_err());
+    }
+
+    #[test]
+    fn creating_an_existing_file_never_truncates_it() {
+        let workspace = TestDir::new();
+        let file = workspace.0.join("file.txt");
+        fs::write(&file, "important data").unwrap();
+        assert!(create_file_or_dir(text(&workspace.0), "file.txt".into(), false).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "important data");
+    }
+
+    #[test]
+    fn creating_an_entry_rejects_traversal_and_missing_parents() {
+        let workspace = TestDir::new();
+        assert!(create_file_or_dir(text(&workspace.0), "../outside".into(), false).is_err());
+        assert!(create_file_or_dir(text(&workspace.0), "missing/file".into(), false).is_err());
+        assert!(!workspace.0.join("missing").exists());
+    }
+
+    #[test]
+    fn saving_a_changed_file_requires_a_new_confirmation() {
+        let workspace = TestDir::new();
+        let file = workspace.0.join("file.txt");
+        fs::write(&file, "agent's changes").unwrap();
+        let result = write_file_content(
+            text(&workspace.0),
+            text(&file),
+            "editor's changes".into(),
+            "original".into(),
+            resolved(&file),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            FileSaveResult::Conflict {
+                current_content: "agent's changes".into()
+            }
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "agent's changes");
+
+        let result = write_file_content(
+            text(&workspace.0),
+            text(&file),
+            "editor's changes".into(),
+            "agent's changes".into(),
+            resolved(&file),
+        )
+        .unwrap();
+        assert_eq!(result, FileSaveResult::Saved);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "editor's changes");
+        assert!(!fs::read_dir(&workspace.0).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rednow-save-")
+        }));
+    }
+
+    #[test]
+    fn saving_a_deleted_or_external_file_is_rejected() {
+        let workspace = TestDir::new();
+        let outside = TestDir::new();
+        let file = outside.0.join("outside.txt");
+        fs::write(&file, "keep").unwrap();
+        assert!(
+            write_file_content(
+                text(&workspace.0),
+                text(&file),
+                "replace".into(),
+                "keep".into(),
+                resolved(&file)
+            )
+            .is_err()
+        );
+        let missing = workspace.0.join("deleted.txt");
+        assert!(
+            write_file_content(
+                text(&workspace.0),
+                text(&missing),
+                "replace".into(),
+                "old".into(),
+                text(&missing)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_operations_reject_symlinks_outside_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let workspace = TestDir::new();
+        let outside = TestDir::new();
+        let file = outside.0.join("outside.txt");
+        fs::write(&file, "keep").unwrap();
+        symlink(&file, workspace.0.join("file-link")).unwrap();
+        symlink(&outside.0, workspace.0.join("dir-link")).unwrap();
+        assert!(
+            read_workspace_file(text(&workspace.0), text(&workspace.0.join("file-link"))).is_err()
+        );
+        assert!(create_file_or_dir(text(&workspace.0), "dir-link/new.txt".into(), false).is_err());
+        assert!(!outside.0.join("new.txt").exists());
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_retargeted_symlink_does_not_overwrite_the_new_target() {
+        use std::os::unix::fs::symlink;
+        let workspace = TestDir::new();
+        let original = workspace.0.join("original.txt");
+        let other = workspace.0.join("other.txt");
+        let link = workspace.0.join("link.txt");
+        fs::write(&original, "same").unwrap();
+        fs::write(&other, "same").unwrap();
+        symlink(&original, &link).unwrap();
+        let opened = read_workspace_file(text(&workspace.0), text(&link)).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+
+        let result = write_file_content(
+            text(&workspace.0),
+            text(&link),
+            "edited".into(),
+            opened.content,
+            opened.resolved_path,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(original).unwrap(), "same");
+        assert_eq!(fs::read_to_string(other).unwrap(), "same");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_symlink_targets_are_not_opened_or_overwritten() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+        let workspace = TestDir::new();
+        let original = workspace.0.join("original.txt");
+        let invalid = workspace
+            .0
+            .join(std::ffi::OsString::from_vec(b"target-\xff".to_vec()));
+        let link = workspace.0.join("link.txt");
+        fs::write(&original, "same").unwrap();
+        fs::write(&invalid, "same").unwrap();
+        symlink(&original, &link).unwrap();
+        let opened = read_workspace_file(text(&workspace.0), text(&link)).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&invalid, &link).unwrap();
+
+        assert!(read_workspace_file(text(&workspace.0), text(&link)).is_err());
+        assert!(
+            write_file_content(
+                text(&workspace.0),
+                text(&link),
+                "edited".into(),
+                opened.content,
+                opened.resolved_path,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(original).unwrap(), "same");
+        assert_eq!(fs::read_to_string(invalid).unwrap(), "same");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_does_not_break_hard_links() {
+        let workspace = TestDir::new();
+        let file = workspace.0.join("original.txt");
+        let link = workspace.0.join("link.txt");
+        fs::write(&file, "old").unwrap();
+        fs::hard_link(&file, &link).unwrap();
+        assert!(
+            write_file_content(
+                text(&workspace.0),
+                text(&file),
+                "new".into(),
+                "old".into(),
+                resolved(&file),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), "old");
+        assert_eq!(fs::read_to_string(link).unwrap(), "old");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unavailable_xattr_syscall_is_not_treated_as_an_unsupported_filesystem() {
+        assert!(!filesystem_lacks_xattrs(
+            &std::io::Error::from_raw_os_error(libc::ENOSYS)
+        ));
+        assert!(filesystem_lacks_xattrs(&std::io::Error::from_raw_os_error(
+            libc::ENOTSUP
+        )));
+        assert!(filesystem_lacks_xattrs(&std::io::Error::from_raw_os_error(
+            libc::EOPNOTSUPP
+        )));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn oversized_extended_attributes_fail_without_allocating() {
+        let error = read_xattr_data(|_, _| 16 * 1024 * 1024 + 1).unwrap_err();
+        assert!(error.to_string().contains("16 MiB"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_save_preserves_extended_attributes() {
+        let workspace = TestDir::new();
+        let file = workspace.0.join("file.txt");
+        fs::write(&file, "old").unwrap();
+        if let Err(error) = xattr::set(&file, "user.rednow-test", b"metadata") {
+            if filesystem_lacks_xattrs(&error) {
+                return;
+            }
+            panic!("Cannot set test extended attribute: {}", error);
+        }
+        assert_eq!(
+            write_file_content(
+                text(&workspace.0),
+                text(&file),
+                "new".into(),
+                "old".into(),
+                resolved(&file),
+            )
+            .unwrap(),
+            FileSaveResult::Saved
+        );
+        assert_eq!(
+            xattr::get(&file, "user.rednow-test").unwrap(),
+            Some(b"metadata".to_vec())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_save_preserves_posix_access_acl() {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = TestDir::new();
+        let file = workspace.0.join("acl.txt");
+        fs::write(&file, "old").unwrap();
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 12345),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permissions.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        if let Err(error) = xattr::set(&file, "system.posix_acl_access", &acl) {
+            if filesystem_lacks_xattrs(&error) {
+                return;
+            }
+            panic!("Cannot set test ACL: {}", error);
+        }
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(
+            write_file_content(
+                text(&workspace.0),
+                text(&file),
+                "new".into(),
+                "old".into(),
+                resolved(&file),
+            )
+            .unwrap(),
+            FileSaveResult::Saved
+        );
+        assert_eq!(
+            xattr::get(&file, "system.posix_acl_access").unwrap(),
+            Some(acl)
+        );
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode(), mode);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn save_metadata_removes_inherited_extra_attributes() {
+        let workspace = TestDir::new();
+        let original_path = workspace.0.join("original.txt");
+        let temporary_path = workspace.0.join("temporary.txt");
+        fs::write(&original_path, "old").unwrap();
+        fs::write(&temporary_path, "new").unwrap();
+        if let Err(error) = xattr::set(&original_path, "user.original", b"keep") {
+            if filesystem_lacks_xattrs(&error) {
+                return;
+            }
+            panic!("Cannot set test extended attribute: {}", error);
+        }
+        xattr::set(&temporary_path, "user.extra", b"remove").unwrap();
+        let original = fs::File::open(&original_path).unwrap();
+        let temporary = fs::File::open(&temporary_path).unwrap();
+        preserve_extended_attributes(&original, &temporary).unwrap();
+        assert_eq!(
+            xattr::get(&temporary_path, "user.original").unwrap(),
+            Some(b"keep".to_vec())
+        );
+        assert_eq!(xattr::get(&temporary_path, "user.extra").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_preserves_permissions_and_internal_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let workspace = TestDir::new();
+        let file = workspace.0.join("script.sh");
+        let link = workspace.0.join("link.sh");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+        symlink(&file, &link).unwrap();
+        assert_eq!(
+            write_file_content(
+                text(&workspace.0),
+                text(&link),
+                "new".into(),
+                "old".into(),
+                resolved(&file),
+            )
+            .unwrap(),
+            FileSaveResult::Saved
+        );
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o750
         );
     }
 }

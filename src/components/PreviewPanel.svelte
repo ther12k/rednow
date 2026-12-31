@@ -1,43 +1,72 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { DevServerConfig, PreviewCaptureEvent } from '../lib/types';
+  import type { DevServerInfo, DevServerTarget } from '../lib/types';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import { captureState } from '../lib/captureState.svelte';
   import CaptureInspector from './CaptureInspector.svelte';
   let {
     workspacePath = '',
-    initialUrl = '',
+    requestedServer = null,
+    onReviewBrief,
   }: {
     workspacePath: string;
-    initialUrl?: string;
+    requestedServer?: DevServerTarget | null;
+    onReviewBrief: (workspace: string, brief: string) => void;
   } = $props();
 
-  let configs = $state<DevServerConfig[]>([]);
-  let runningIds = $state<Set<string>>(new Set());
-  // Navigation state starts empty; the initialUrl effect below drives the first load
+  let readyServers = $state<DevServerInfo[]>([]);
   let urlInput = $state('');
-  let currentUrl = $state('');
   let iframeKey = $state(0);
   let viewport = $state<'full' | 1440 | 390>('full');
 
-  // Navigation stack we control (cross-origin iframes hide their own history)
-  let history = $state<string[]>([]);
+  type PreviewTarget = { url: string } | DevServerTarget;
+  let history = $state<PreviewTarget[]>([]);
   let historyIndex = $state(-1);
+  const target = $derived(history[historyIndex]);
+  const currentUrl = $derived.by(() => {
+    const entry = target;
+    if (!entry) return '';
+    if ('url' in entry) return entry.url;
+    return readyServers.find((server) => server.id === entry.id && server.generation === entry.generation)?.url ?? '';
+  });
 
   let unlistenStatus: UnlistenFn | null = null;
-  let unlistenCapture: UnlistenFn | null = null;
   let unlistenGit: UnlistenFn | null = null;
-  let inspectDir = $state('');
+  let inspectCapture = $state('');
+  let captureIds = $state<string[]>([]);
   let mode = $state<'page' | 'inspect'>('page');
   let autoReload = $state(true);
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
-  let configRequestId = 0;
+  let serverSnapshotRequestId = 0;
+  let serverWorkspace: string | null = null;
   let observedWorkspace = $state<string | null>(null);
   // WebKitGTK cannot reliably distinguish iframe-originated Tauri IPC from
   // the privileged app window. Keep arbitrary pages external on Linux.
   const inlinePreviewAllowed = !navigator.userAgent.toLowerCase().includes('linux');
+
+  const completedCapture = $derived.by(() => {
+    const event = captureState.lastEvent;
+    if (event?.stage !== 'done' || event.workspace !== workspacePath) return '';
+    const id = event.directory?.split(/[\\/]/).pop() ?? '';
+    return /^\d+$/.test(id) ? id : '';
+  });
+  const availableCaptures = $derived(
+    [...new Set([...captureIds, ...(completedCapture ? [completedCapture] : [])])]
+      .sort((a, b) => b.length - a.length || b.localeCompare(a))
+  );
+
+  function inspect(id: string) {
+    if (!availableCaptures.includes(id)) return;
+    inspectCapture = id;
+    mode = 'inspect';
+  }
+
+  function captureLabel(id: string): string {
+    const date = new Date(Number(id) / 1_000_000);
+    return Number.isFinite(date.getTime()) ? date.toLocaleString() : id;
+  }
 
   function isReloadableLocalUrl(value: string): boolean {
     try {
@@ -93,46 +122,47 @@
     }, 800);
   }
 
-  async function loadConfigs(path: string) {
-    const thisRequest = ++configRequestId;
-    configs = [];
+  async function loadServerStatus(path: string) {
+    const request = ++serverSnapshotRequestId;
     if (!path) return;
     try {
-      const result = await api.detectDevServers(path);
-      if (!disposed && thisRequest === configRequestId && path === workspacePath) {
-        configs = result;
-      }
-    } catch {
-      if (!disposed && thisRequest === configRequestId && path === workspacePath) {
-        configs = [];
+      const snapshot = await api.getDevServerSnapshot(path);
+      if (disposed || request !== serverSnapshotRequestId || path !== workspacePath) return;
+      serverWorkspace = snapshot.workspace_path;
+      readyServers = snapshot.servers.filter((server) => server.phase === 'ready' && server.url);
+    } catch (error) {
+      if (!disposed && request === serverSnapshotRequestId && path === workspacePath) {
+        readyServers = [];
+        console.error('Failed to load dev server status:', error);
       }
     }
   }
 
-  function navigate(url: string, pushHistory = true) {
+  function openTarget(next: PreviewTarget) {
+    history = [...history.slice(0, historyIndex + 1), next];
+    historyIndex = history.length - 1;
+    iframeKey++;
+  }
+
+  function navigate(url: string) {
     const trimmed = url.trim();
     if (!trimmed) return;
     const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-    if (pushHistory) {
-      history = [...history.slice(0, historyIndex + 1), normalized];
-      historyIndex = history.length - 1;
-    }
-    currentUrl = normalized;
+    openTarget({ url: normalized });
     urlInput = normalized;
-    iframeKey++;
   }
 
   function goBack() {
     if (historyIndex > 0) {
       historyIndex--;
-      navigate(history[historyIndex], false);
+      iframeKey++;
     }
   }
 
   function goForward() {
     if (historyIndex < history.length - 1) {
       historyIndex++;
-      navigate(history[historyIndex], false);
+      iframeKey++;
     }
   }
 
@@ -140,9 +170,9 @@
     iframeKey++;
   }
 
-  function onServerSelect(label: string) {
-    const cfg = configs.find((c) => c.label === label);
-    if (cfg) navigate(`http://localhost:${cfg.port}`);
+  function onServerSelect(id: string) {
+    const server = readyServers.find((server) => server.id === id);
+    if (server) openTarget({ id, generation: server.generation });
   }
 
   async function retainListener(
@@ -162,28 +192,16 @@
     try {
       if (!(await retainListener(
         () => api.onDevServerStatus((payload) => {
-          if (disposed) return;
-          const next = new Set(runningIds);
-          if (payload.running) next.add(payload.id);
-          else next.delete(payload.id);
-          runningIds = next;
+          if (disposed || (serverWorkspace && payload.workspace_path !== serverWorkspace)) return;
+          if (payload.phase !== 'ready') {
+            readyServers = readyServers.filter((server) =>
+              server.id !== payload.id || server.generation !== payload.generation);
+          }
+          void loadServerStatus(workspacePath);
         }),
         (unlisten) => (unlistenStatus = unlisten)
       ))) return;
-
-      // Capture events are tracked app-wide (App.svelte) so closing this pane
-      // mid-capture cannot orphan the result. Only mirror the artifact path
-      // locally when completion belongs to the workspace shown here.
-      if (!(await retainListener(
-        () => api.onPreviewCapture((payload) => {
-          if (disposed) return;
-          if (payload.workspace !== workspacePath) return;
-          if (payload.stage === 'done' && payload.directory) {
-            inspectDir = payload.directory;
-          }
-        }),
-        (unlisten) => (unlistenCapture = unlisten)
-      ))) return;
+      void loadServerStatus(workspacePath);
 
       await retainListener(
         () => api.onGitChanged((payload) => {
@@ -202,11 +220,14 @@
 
   onDestroy(() => {
     disposed = true;
-    configRequestId++;
+    serverSnapshotRequestId++;
     clearReloadTimer();
     if (unlistenStatus) unlistenStatus();
-    if (unlistenCapture) unlistenCapture();
     if (unlistenGit) unlistenGit();
+  });
+
+  $effect.pre(() => {
+    urlInput = currentUrl;
   });
 
   $effect.pre(() => {
@@ -219,16 +240,12 @@
     if (path !== observedWorkspace) {
       observedWorkspace = path;
       clearReloadTimer();
-      // Restore the capture result only for the workspace that owns it.
-      inspectDir =
-        captureState.lastEvent?.workspace === path &&
-        captureState.lastEvent.stage === 'done' &&
-        captureState.lastEvent.directory
-          ? captureState.lastEvent.directory
-          : '';
+      inspectCapture = '';
+      captureIds = [];
       mode = 'page';
-      runningIds = new Set();
-      void loadConfigs(path);
+      readyServers = [];
+      serverWorkspace = null;
+      void loadServerStatus(path);
     }
 
     if (
@@ -240,6 +257,27 @@
     ) {
       clearReloadTimer();
     }
+  });
+
+  // Read the on-disk catalog on open and when app-scoped capture tracking
+  // reports completion. This also makes older captures reachable after restart.
+  $effect(() => {
+    const path = workspacePath;
+    const completed = completedCapture;
+    if (!path) return;
+    let current = true;
+    const root = `${path.replace(/[\\/]$/, '')}/.rednow/captures`;
+    void api.listFiles(root, 1).then((entries) => {
+      if (!current || path !== workspacePath) return;
+      captureIds = entries
+        .filter((entry) => entry.is_dir && /^\d+$/.test(entry.name) &&
+          entry.children?.some((file) => !file.is_dir && file.name === 'capture.json'))
+        .map((entry) => entry.name);
+    }).catch(() => {
+      // A workspace without captures does not have this directory yet.
+      if (current && path === workspacePath) captureIds = completed ? [completed] : [];
+    });
+    return () => { current = false; };
   });
 
   // Keep our own ref on the repo watcher so reloads work while any preview
@@ -254,10 +292,11 @@
     }
   });
 
-  // Follow external navigation requests (e.g. the Servers tab Preview button)
+  // Track the launcher generation, not its current port, for managed previews.
   $effect(() => {
-    if (initialUrl) {
-      untrack(() => navigate(initialUrl));
+    if (requestedServer) {
+      const { id, generation } = requestedServer;
+      untrack(() => openTarget({ id, generation }));
     }
   });
 </script>
@@ -270,17 +309,29 @@
       <button onclick={reload} disabled={!currentUrl} title="Reload">⟳</button>
     </div>
 
-    {#if configs.length > 0}
+    {#if readyServers.length > 0}
       <select
         class="server-select"
         onchange={(e) => onServerSelect(e.currentTarget.value)}
-        title="Running servers first — pick to preview"
+        title="Preview a ready server"
       >
         <option value="">Server…</option>
-        {#each [...configs].sort((a, b) => Number(runningIds.has(b.label)) - Number(runningIds.has(a.label))) as cfg}
-          <option value={cfg.label}>
-            {runningIds.has(cfg.label) ? '● ' : ''}{cfg.label}
-          </option>
+        {#each readyServers as server (server.id)}
+          <option value={server.id}>{server.id}</option>
+        {/each}
+      </select>
+    {/if}
+
+    {#if availableCaptures.length}
+      <select
+        class="server-select"
+        aria-label="Inspect saved capture"
+        value={mode === 'inspect' ? inspectCapture : ''}
+        onchange={(event) => inspect(event.currentTarget.value)}
+      >
+        <option value="" disabled>Saved captures...</option>
+        {#each availableCaptures as id (id)}
+          <option value={id}>{captureLabel(id)}</option>
         {/each}
       </select>
     {/if}
@@ -327,24 +378,29 @@
         const targetWorkspace = workspacePath;
         const targetUrl = currentUrl;
         if (!targetUrl || !targetWorkspace || captureState.requestWorkspace) return;
+        const requestId = crypto.randomUUID();
+        captureState.requestId = requestId;
         captureState.requestWorkspace = targetWorkspace;
         captureState.lastEvent = {
+          request_id: requestId,
           stage: 'running',
           message: 'Starting capture…',
           directory: null,
           workspace: targetWorkspace,
         };
-        api.previewCapture(targetUrl, targetWorkspace).catch((e) => {
-          if (captureState.requestWorkspace !== targetWorkspace) return;
+        api.previewCapture(requestId, targetUrl, targetWorkspace).then(() => {
+          if (captureState.requestId === requestId) captureState.accepted = true;
+        }).catch((e) => {
+          if (captureState.requestId !== requestId) return;
           captureState.requestWorkspace = null;
-          if (workspacePath === targetWorkspace) {
-            captureState.lastEvent = {
-              stage: 'error',
-              message: String(e),
-              directory: null,
-              workspace: targetWorkspace,
-            };
-          }
+          captureState.requestId = null;
+          captureState.lastEvent = {
+            request_id: requestId,
+            stage: 'error',
+            message: String(e),
+            directory: null,
+            workspace: targetWorkspace,
+          };
         });
       }}
       disabled={!currentUrl || !workspacePath || captureState.requestWorkspace !== null}
@@ -359,19 +415,35 @@
     {@const status = captureState.lastEvent}
     <div class="capture-status" class:error={status.stage === 'error'}>
       <span class="capture-msg">
-        {status.stage === 'running' ? '⏳ ' : status.stage === 'done' ? '✅ ' : '⚠️ '}
-        {status.message}
+        {captureState.cancelError ?? status.message}
       </span>
-      {#if status.directory}
-        <button
-          class="btn-reveal"
-          onclick={() => {
-            mode = 'inspect';
+      {#if status.stage === 'running'}
+        <button class="btn-reveal" disabled={!captureState.accepted || captureState.cancelling}
+          onclick={async () => {
+            const id = captureState.requestId;
+            if (!id) return;
+            captureState.cancelling = true;
+            captureState.cancelError = null;
+            try {
+              await api.cancelPreviewCapture(id);
+            } catch (error) {
+              if (captureState.requestId !== id) return;
+              captureState.cancelling = false;
+              captureState.cancelError = `Could not cancel capture: ${error}`;
+            }
           }}
-          disabled={mode === 'inspect'}
-        >
-          Inspect
-        </button>
+        >{captureState.cancelling ? 'Cancelling...' : 'Cancel'}</button>
+      {/if}
+      {#if status.directory}
+        {#if completedCapture}
+          <button
+            class="btn-reveal"
+            onclick={() => inspect(completedCapture)}
+            disabled={mode === 'inspect' && inspectCapture === completedCapture}
+          >
+            Inspect
+          </button>
+        {/if}
         <button
           class="btn-reveal"
           onclick={() => {
@@ -391,14 +463,16 @@
   {/if}
 
   <div class="preview-viewport" data-mode={viewport}>
-    {#if mode === 'inspect' && inspectDir}
+    {#if mode === 'inspect' && inspectCapture}
       <div class="inspect-wrap">
         <div class="inspect-bar">
           <button class="btn-reveal" onclick={() => (mode = 'page')}>← Back to page</button>
-          <span class="inspect-hint">Measured from the latest capture (clean-room)</span>
+          <span class="inspect-hint">{captureLabel(inspectCapture)}</span>
         </div>
         <div class="inspect-body">
-          <CaptureInspector captureDir={inspectDir} />
+          {#key inspectCapture}
+            <CaptureInspector {workspacePath} captureId={inspectCapture} {onReviewBrief} />
+          {/key}
         </div>
       </div>
     {:else if currentUrl && !inlinePreviewAllowed}
@@ -419,6 +493,8 @@
       {#key iframeKey}
         <iframe src={currentUrl} title="App preview"></iframe>
       {/key}
+    {:else if target && 'id' in target}
+      <div class="preview-empty" role="status">Preview URL not verified for {target.id}.</div>
     {:else}
       <div class="preview-empty">
         <div class="empty-icon">🌐</div>
