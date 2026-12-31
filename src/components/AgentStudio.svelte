@@ -27,6 +27,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import { api } from '../lib/api';
+  import { agentProviderNotice } from '../lib/agentProvider';
   import type { AgentMessage, AgentProviderInfo, AgentModelInfo, AgentRunSnapshot, AgentRuntimeSnapshot, DbConversation, DbMessage, DbMessagePage } from '../lib/types';
 
   let { workspacePath = '' }: { workspacePath: string } = $props();
@@ -69,6 +70,9 @@
       ? activeRun : null
   );
   const isRunning = $derived(activeRun !== null || isSubmitting);
+  const providerNotice = $derived(
+    activeRun || (runtimeKnown && !isSubmitting) ? agentProviderNotice(activeRun, selectedProvider) : null
+  );
   const inputDisabled = $derived(
     isRunning || !initialized || !runtimeKnown || !providersReady || loadingConversations ||
     creatingWorkspace === workspacePath || !activeConversationId
@@ -530,15 +534,19 @@
         </select>
       {/if}
 
-      <select class="provider-select" bind:value={selectedProvider} disabled={isRunning}>
-        {#each providers as p}
-          <option value={p.name} disabled={!p.installed || !!p.unavailable_reason}>
-            {p.name}{p.unavailable_reason ? ' (unsupported)' : !p.installed ? ' (not installed)' : p.version ? ` (${p.version})` : ' (simulation)'}
-          </option>
-        {/each}
-      </select>
+      {#if activeRun}
+        <span class="provider-select">{activeRun.provider}</span>
+      {:else}
+        <select class="provider-select" bind:value={selectedProvider} disabled={isRunning}>
+          {#each providers as p}
+            <option value={p.name} disabled={!p.installed || !!p.unavailable_reason}>
+              {p.name}{p.unavailable_reason ? ' (unsupported)' : !p.installed ? ' (not installed)' : p.version ? ` (${p.version})` : ' (simulation)'}
+            </option>
+          {/each}
+        </select>
+      {/if}
 
-      {#if providerModels.length > 0}
+      {#if !activeRun && providerModels.length > 0}
         <select
           class="provider-select model-select"
           bind:value={selectedModel}
@@ -552,11 +560,9 @@
         </select>
       {/if}
     </div>
-    <div class="provider-note">
-      {selectedProvider === 'Claude Code'
-        ? 'Claude Code manages its own permissions. Rednow approvals do not apply.'
-        : 'Simulation only. No commands run or files change.'}
-    </div>
+    {#if providerNotice}
+      <div class="provider-note">{providerNotice}</div>
+    {/if}
   </div>
 
   <!-- Messages Scroll Area -->

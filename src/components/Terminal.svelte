@@ -3,6 +3,7 @@
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import { api } from '../lib/api';
+  import { replayTerminalSnapshot } from '../lib/terminalReplay';
 
   let {
     sessionId = 'term-1',
@@ -128,8 +129,7 @@
         showError('This terminal session was replaced. Select Restart to reconnect.');
         return;
       }
-      term?.reset();
-      term?.write(snapshot.output);
+      if (term) replayTerminalSnapshot(term, snapshot.output);
       lastSequence = snapshot.sequence;
       for (const sequence of pendingOutput.keys()) {
         if (sequence <= lastSequence) pendingOutput.delete(sequence);
@@ -197,7 +197,7 @@
       activeGeneration = snapshot.generation;
       lastSequence = snapshot.sequence;
       sessionCwd = snapshot.cwd ?? '';
-      term.write(snapshot.output);
+      replayTerminalSnapshot(term, snapshot.output);
       lifecycle = 'running';
       for (const event of queuedOutput) receiveOutput(event);
       queuedOutput = [];

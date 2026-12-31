@@ -243,6 +243,7 @@ export interface CraftRuntimeSnapshot {
 export interface CraftActiveTool {
   id: string;
   tool: string;
+  workspace: string;
   stoppable: boolean;
 }
 

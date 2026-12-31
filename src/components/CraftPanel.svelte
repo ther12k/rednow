@@ -235,8 +235,14 @@
     <div class="active-runs">
       {#each runningTools as run (run.id)}
         <div class="run-chip">
-          <span class="pulse">●</span> {run.tool}
-          <button class="btn-stop" title="Stop {run.tool}" aria-label="Stop {run.tool}"
+          <span class="pulse" aria-hidden="true">●</span>
+          <span class="run-identity">
+            <strong>{run.tool}</strong>
+            <span>{run.workspace}</span>
+            <span>{run.id}</span>
+          </span>
+          <button class="btn-stop" title="Stop {run.tool} in {run.workspace} ({run.id})"
+            aria-label="Stop {run.tool} in {run.workspace} ({run.id})"
             disabled={!run.stoppable || stopping.has(run.id)} onclick={() => stopTool(run.id)}>⏹</button>
         </div>
       {/each}
@@ -473,12 +479,19 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    max-width: 100%;
     padding: 3px 8px;
     background: var(--accent-faint);
     border: 1px solid var(--accent);
     border-radius: 12px;
     font-size: 10.5px;
     font-family: var(--font-mono);
+  }
+
+  .run-identity {
+    display: grid;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .pulse {

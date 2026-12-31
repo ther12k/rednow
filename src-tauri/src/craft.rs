@@ -307,6 +307,7 @@ struct ToolRun {
     token: RunToken,
     child: Option<Child>,
     tool: String,
+    workspace: String,
     status_sink: Option<StatusSink>,
     readers: Arc<AtomicUsize>,
     exited_at: Option<Instant>,
@@ -332,6 +333,7 @@ pub struct CraftRuntimeSnapshot {
 pub struct CraftActiveTool {
     id: String,
     tool: String,
+    workspace: String,
     stoppable: bool,
 }
 
@@ -342,6 +344,7 @@ impl CraftState {
             run.child.as_ref().map(|_| CraftActiveTool {
                 id: id.clone(),
                 tool: run.tool.clone(),
+                workspace: run.workspace.clone(),
                 stoppable: !run.terminating && run.exited_at.is_none(),
             })
         }).collect();
@@ -353,7 +356,7 @@ impl CraftState {
         }
     }
 
-    fn reserve_tool(&self, id: &str) -> Result<ToolReservation, String> {
+    fn reserve_tool(&self, id: &str, workspace: &str) -> Result<ToolReservation, String> {
         let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if runtime.shutting_down {
             return Err("Craft is shutting down".to_string());
@@ -371,6 +374,7 @@ impl CraftState {
                 token: token.clone(),
                 child: None,
                 tool: String::new(),
+                workspace: workspace.to_string(),
                 status_sink: None,
                 readers: Arc::new(AtomicUsize::new(0)),
                 exited_at: None,
@@ -1090,7 +1094,7 @@ pub fn craft_tool_run(
     tool: String,
     args: Vec<String>,
 ) -> Result<(), String> {
-    let mut reservation = state.reserve_tool(&id)?;
+    let mut reservation = state.reserve_tool(&id, &workspace)?;
     let cli = craft_cli_path()
         .ok_or_else(|| "craft-anything-cli is not installed. Install it with `cargo install --path apps/craft-anything-cli` from github.com/storytold/craft-anything".to_string())?;
     let subcommand = tool.replace('_', "-");
@@ -1656,7 +1660,7 @@ mod capture_tests {
             let tx = tx.clone();
             workers.push(thread::spawn(move || {
                 start.wait();
-                let reservation = state.reserve_tool("same-id");
+                let reservation = state.reserve_tool("same-id", "/workspace");
                 tx.send(reservation.is_ok()).unwrap();
                 finish.wait();
                 drop(reservation);
@@ -1680,7 +1684,7 @@ mod capture_tests {
     fn stopped_tool_is_killed_reaped_and_emits_one_final_status() {
         let state = CraftState::default();
         let (status, logs, rx, _) = sinks();
-        let mut reservation = state.reserve_tool("run").unwrap();
+        let mut reservation = state.reserve_tool("run", "/workspace").unwrap();
         let pid = reservation
             .start(&mut fixture_command("sleep"), "first".into(), status, logs)
             .unwrap();
@@ -1697,10 +1701,42 @@ mod capture_tests {
     }
 
     #[test]
+    fn active_tools_keep_workspace_and_run_identity_in_stable_order() {
+        let state = CraftState::default();
+        let (status, logs, _statuses, _lines) = sinks();
+        for (id, workspace) in [("craft-b", "/second/project"), ("craft-a", "/first/project")] {
+            state
+                .reserve_tool(id, workspace)
+                .unwrap()
+                .start(
+                    &mut fixture_command("sleep"),
+                    "same-tool".into(),
+                    status.clone(),
+                    logs.clone(),
+                )
+                .unwrap();
+        }
+
+        let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+        state.stop_tool("craft-a").unwrap();
+        let remaining = state.snapshot();
+        state.shutdown();
+        assert_eq!(
+            snapshot["active_tools"],
+            serde_json::json!([
+                {"id": "craft-a", "tool": "same-tool", "workspace": "/first/project", "stoppable": true},
+                {"id": "craft-b", "tool": "same-tool", "workspace": "/second/project", "stoppable": true}
+            ])
+        );
+        assert_eq!(remaining.active_tools.len(), 1);
+        assert_eq!(remaining.active_tools[0].id, "craft-b");
+    }
+
+    #[test]
     fn natural_exit_is_reported_and_reaped_after_output() {
         let state = CraftState::default();
         let (status, logs, rx, log_rx) = sinks();
-        let mut reservation = state.reserve_tool("short").unwrap();
+        let mut reservation = state.reserve_tool("short", "/workspace").unwrap();
         let pid = reservation
             .start(
                 &mut fixture_command("exit"),
@@ -1726,7 +1762,7 @@ mod capture_tests {
     fn stale_waiter_cannot_remove_or_report_a_replacement() {
         let state = CraftState::default();
         let (status, logs, rx, _) = sinks();
-        let mut old = state.reserve_tool("reused").unwrap();
+        let mut old = state.reserve_tool("reused", "/workspace-old").unwrap();
         let old_token = old.token.clone();
         old.start(
             &mut fixture_command("sleep"),
@@ -1739,7 +1775,7 @@ mod capture_tests {
         state.stop_tool("reused").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().tool, "old");
 
-        let mut replacement = state.reserve_tool("reused").unwrap();
+        let mut replacement = state.reserve_tool("reused", "/workspace-new").unwrap();
         let pid = replacement
             .start(&mut fixture_command("sleep"), "new".into(), status, logs)
             .unwrap();
@@ -1761,7 +1797,7 @@ mod capture_tests {
         assert!(stale_returned);
         assert_eq!(snapshot.active_tool_count, 1);
         assert_eq!(snapshot.active_tools, vec![CraftActiveTool {
-            id: "reused".into(), tool: "new".into(), stoppable: true,
+            id: "reused".into(), tool: "new".into(), workspace: "/workspace-new".into(), stoppable: true,
         }]);
         assert!(unexpected.is_none());
         assert!(!finished.running);
@@ -1773,7 +1809,7 @@ mod capture_tests {
     #[test]
     fn shutdown_cancels_pending_starts_and_never_spawns_them_later() {
         let state = CraftState::default();
-        let mut tool = state.reserve_tool("pending").unwrap();
+        let mut tool = state.reserve_tool("pending", "/workspace").unwrap();
         let capture = state.reserve_capture(None).unwrap();
         assert_eq!(
             state.snapshot(),
@@ -1804,7 +1840,7 @@ mod capture_tests {
             .is_err()
         );
         assert!(capture.spawn(&mut fixture_command("sleep")).is_err());
-        assert!(state.reserve_tool("later").is_err());
+        assert!(state.reserve_tool("later", "/workspace").is_err());
         assert!(state.reserve_capture(None).is_err());
     }
 
@@ -1812,7 +1848,7 @@ mod capture_tests {
     fn shutdown_kills_and_reaps_tool_and_capture_while_guard_is_held() {
         let state = CraftState::default();
         let (status, logs, rx, _) = sinks();
-        let mut tool = state.reserve_tool("tool").unwrap();
+        let mut tool = state.reserve_tool("tool", "/workspace").unwrap();
         let tool_pid = tool
             .start(&mut fixture_command("sleep"), "tool".into(), status, logs)
             .unwrap();
