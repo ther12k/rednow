@@ -45,7 +45,7 @@ const hooks = registerHooks({
 
 const window = new Window({ settings: { disableIframePageLoading: true } });
 Object.assign(globalThis, { window, self: window, document: window.document });
-for (const key of ['Node', 'Element', 'HTMLElement', 'Text', 'Comment', 'ResizeObserver']) {
+for (const key of ['Node', 'Element', 'HTMLElement', 'Text', 'Comment', 'MutationObserver', 'ResizeObserver']) {
   globalThis[key] = window[key];
 }
 
@@ -54,6 +54,7 @@ const { default: xterm } = await import('@xterm/xterm');
 const { default: TerminalPanel } = await import('../src/components/Terminal.svelte');
 const { default: PreviewPanel } = await import('../src/components/PreviewPanel.svelte');
 const { default: BleedPanel } = await import('../src/components/BleedPanel.svelte');
+const { default: AgentStudio } = await import('../src/components/AgentStudio.svelte');
 const { bleedEnabled } = await import('../src/lib/bleed.ts');
 
 after(async () => {
@@ -160,6 +161,46 @@ test('Bleed panel reviews edit and import separately, reopens, and preserves scr
   assert.equal(dst.querySelector('textarea').value, scratch.text);
   await click('Undo design edit');
   assert.equal(dst.querySelector('textarea').value, concurrent.text);
+});
+
+test('Agent Studio can stop an approval run from a removed workspace after remount', async (t) => {
+  const workspace = '/open-project';
+  const removed = '/removed-worktree';
+  let active = {
+    run_id: 'worktree-run', conversation_id: 'worktree-chat', workspace: removed,
+    provider: 'Rednow Assistant', status: 'running', cancel_requested: false,
+    agent_message_id: 'simulated-message', content: '', output_start: 0, output_end: 0,
+    persistence_error: false, plan_steps: [],
+    pending_approval: { run_id: 'worktree-run', request_id: 'approval', workspace: removed },
+  };
+  const stopped = [];
+  const stop = deferred();
+  const pane = mountPanel(t, AgentStudio, { workspacePath: workspace }, {
+    detect_agent_providers: () => [],
+    list_agent_models: () => [],
+    db_get_setting: () => null,
+    db_list_conversations: (args) => {
+      assert.deepEqual(args, { workspace });
+      return [{ id: 'open-chat', workspace, title: 'Current chat', provider: 'Rednow Assistant' }];
+    },
+    db_get_messages: () => ({ messages: [], before: null }),
+    agent_get_runtime_state: () => ({ active, unsaved: [] }),
+    agent_cancel: ({ runId }) => {
+      stopped.push(runId);
+      return stop.promise.then(() => { active = null; });
+    },
+  });
+  const stopButton = () => pane.querySelector('.run-elsewhere button');
+  await waitFor(() => pane.querySelector('.run-elsewhere')?.textContent.includes('another workspace'));
+  assert.equal(pane.querySelector('.approval-card'), null);
+  assert.equal(pane.querySelector('textarea').disabled, true);
+  assert.equal(stopButton()?.textContent.trim(), 'Stop run');
+  flushSync(() => stopButton().click());
+  assert.equal(stopButton().disabled, true);
+  assert.deepEqual(stopped, ['worktree-run']);
+  stop.resolve();
+  await waitFor(() => !pane.querySelector('textarea').disabled);
+  assert.equal(stopButton(), null);
 });
 
 const cwd = '/workspace';
@@ -599,6 +640,29 @@ test('Terminal restart cannot send a reply from an old xterm write to the new sh
   await terminal.flush();
   assert.deepEqual(terminal.sent, [[id, '\x1b[1;4R', generation]]);
   assert.equal(terminal.line(), 'new');
+});
+
+test('Terminal restart restores the cursor hidden by the exited shell', async (t) => {
+  const oldGeneration = generation - 1;
+  let current = oldGeneration;
+  const terminal = mountTerminal(t, () => current === oldGeneration
+    ? { ...snapshot(0, []), generation: oldGeneration }
+    : snapshot(1, ['\x1b[?25$p']), {
+    getCursor: () => ({ generation: current, sequence: 0 }),
+  });
+  await terminal.ready;
+  await emitOutput(1, '\x1b[?25l\x1b[?25$p', oldGeneration);
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [[id, '\x1b[?25;2$y', oldGeneration]]);
+  await emitExit(1, 0, oldGeneration);
+  current = generation;
+  terminal.restart();
+  await waitFor(() => terminal.status() === 'running');
+  await terminal.flush();
+  assert.deepEqual(terminal.sent, [
+    [id, '\x1b[?25;2$y', oldGeneration],
+    [id, '\x1b[?25;1$y', generation],
+  ]);
 });
 
 test('Terminal parser restart matrix: incomplete sequences do not affect a new shell', async (t) => {

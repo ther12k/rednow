@@ -139,11 +139,19 @@ pub struct WorkspaceListing {
     files: Vec<FileEntry>,
 }
 
-#[tauri::command]
-pub fn open_workspace(root: String, max_depth: Option<usize>) -> Result<WorkspaceListing, String> {
+#[tauri::command(async)]
+pub fn open_workspace(
+    db: tauri::State<crate::db::DbState>,
+    root: String,
+    max_depth: Option<usize>,
+) -> Result<WorkspaceListing, String> {
     let path = workspace_root(&root)?;
+    let display_path = workspace_display_path(&path);
+    if path.to_str().is_some() {
+        crate::db::migrate_workspace_history(&db, &path, &display_path)?;
+    }
     Ok(WorkspaceListing {
-        path: workspace_display_path(&path),
+        path: display_path,
         files: scan_dir(&path, 0, max_depth.unwrap_or(4)),
     })
 }
@@ -1127,7 +1135,7 @@ mod clone_tests {
         let workspace = TestDir::new();
         let file = workspace.0.join("file.txt");
         fs::write(&file, "keep").unwrap();
-        assert!(open_workspace(text(&file), None).is_err());
+        assert!(workspace_root(&text(&file)).is_err());
     }
 
     #[test]

@@ -208,8 +208,8 @@
     exitTimer = null;
     const reset = new Promise<void>((done) => {
       // xterm's reset() leaves the escape parser mid-sequence. Cancel any
-      // partial sequence, then issue RIS in the same queue as the old writes.
-      term?.write('\x18\x1bc', done);
+      // partial sequence, issue RIS, and make the cursor visible explicitly.
+      term?.write('\x18\x1bc\x1b[?25h', done);
     });
 
     try {

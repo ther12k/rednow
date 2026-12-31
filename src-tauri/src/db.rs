@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -153,12 +153,67 @@ fn initialize_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Failed to initialize database tables: {}", e))
 }
 
+pub(crate) fn migrate_workspace_history(
+    db: &DbState,
+    canonical: &Path,
+    workspace: &str,
+) -> Result<(), String> {
+    let candidates = {
+        let conn = db.conn.lock().map_err(|_| "Database lock unavailable")?;
+        (|| -> rusqlite::Result<Vec<String>> {
+            let mut stmt = conn.prepare(
+                "SELECT workspace FROM conversations WHERE workspace <> ?1
+                 UNION SELECT workspace FROM agent_runs WHERE workspace <> ?1
+                 UNION SELECT workspace FROM memory_notes WHERE workspace <> ?1
+                 UNION SELECT path FROM recent_workspaces WHERE path <> ?1",
+            )?;
+            stmt.query_map([workspace], |row| row.get::<_, String>(0))?
+                .collect()
+        })()
+        .map_err(|error| format!("Could not find workspace history: {error}"))?
+    };
+    // Verify aliases without holding the database lock during filesystem I/O.
+    let aliases: Vec<_> = candidates
+        .into_iter()
+        .filter(|legacy| fs::canonicalize(legacy).is_ok_and(|path| path == canonical))
+        .collect();
+    if aliases.is_empty() {
+        return Ok(());
+    }
+
+    let mut conn = db.conn.lock().map_err(|_| "Database lock unavailable")?;
+    (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for legacy in aliases {
+            // IDs are independent of the workspace key, so existing and legacy
+            // rows can coexist. Messages, output chunks and sessions keep their IDs.
+            for sql in [
+                "UPDATE conversations SET workspace = ?1 WHERE workspace = ?2",
+                "UPDATE agent_runs SET workspace = ?1 WHERE workspace = ?2",
+                "UPDATE memory_notes SET workspace = ?1 WHERE workspace = ?2",
+                "INSERT INTO recent_workspaces (path, last_opened)
+                 SELECT ?1, last_opened FROM recent_workspaces WHERE path = ?2
+                 ON CONFLICT(path) DO UPDATE SET last_opened = MAX(last_opened, excluded.last_opened)",
+                "DELETE FROM recent_workspaces WHERE path = ?2",
+            ] {
+                tx.execute(sql, params![workspace, legacy])?;
+            }
+        }
+        tx.commit()
+    })()
+    .map_err(|error| format!("Could not migrate workspace history: {error}"))
+}
+
 #[tauri::command]
 pub fn db_list_conversations(
     state: tauri::State<DbState>,
     workspace: String,
 ) -> Result<Vec<DbConversation>, String> {
-    let conn = state.conn.lock().unwrap();
+    list_conversations_inner(&state, &workspace)
+}
+
+fn list_conversations_inner(db: &DbState, workspace: &str) -> Result<Vec<DbConversation>, String> {
+    let conn = db.conn.lock().map_err(|_| "Database lock unavailable")?;
     let mut stmt = conn
         .prepare(
             "SELECT id, workspace, title, provider, created_at, updated_at
@@ -973,6 +1028,142 @@ mod agent_run_tests {
         assert_eq!(messages[0].run_id, None);
         assert_eq!(messages[0].run_status, None);
         assert_eq!(messages[0].run_provider, None);
+    }
+
+    #[test]
+    fn workspace_history_migration_merges_aliases_without_losing_records() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("rednow-{}", uuid::Uuid::new_v4())));
+        let project = scratch.0.join("project");
+        let other = scratch.0.join("separate-project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir(&other).unwrap();
+        let workspace = project.to_str().unwrap();
+        let canonical = fs::canonicalize(&project).unwrap();
+        let trailing = format!("{workspace}/");
+        let dot = format!("{workspace}/.");
+        let missing = format!("{workspace}/deleted-worktree");
+        let db = test_database();
+        let keys = [
+            ("current", workspace),
+            ("legacy", &trailing),
+            ("dot", &dot),
+            ("missing", &missing),
+            ("other", other.to_str().unwrap()),
+        ];
+        for (id, key) in keys {
+            add_conversation(&db, id, key);
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO memory_notes (id, workspace, title, content, created_at, updated_at)
+                 VALUES (?1, ?2, 'Same title', ?1, 1, 1)",
+                params![id, key],
+            ).unwrap();
+        }
+        start_agent_run(
+            &db,
+            "legacy-run",
+            "legacy",
+            &trailing,
+            "Claude Code",
+            "retained prompt",
+        )
+        .unwrap();
+        update_agent_run(
+            &db,
+            "legacy-run",
+            "legacy",
+            "run-agent-legacy-run",
+            0,
+            "retained output",
+            "completed",
+        )
+        .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO agent_sessions VALUES ('legacy', 'Claude Code', 'retained-session', 1)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO recent_workspaces VALUES (?1, 5), (?2, 10), (?3, 3)",
+                params![workspace, trailing, dot],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_workspace_migration BEFORE UPDATE ON memory_notes
+                 BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        }
+        assert!(migrate_workspace_history(&db, &canonical, workspace).is_err());
+        assert_eq!(
+            list_conversations_inner(&db, &trailing).unwrap()[0].id,
+            "legacy"
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_workspace_migration")
+            .unwrap();
+
+        for _ in 0..2 {
+            migrate_workspace_history(&db, &canonical, workspace).unwrap();
+            let mut chats: Vec<_> = list_conversations_inner(&db, workspace)
+                .unwrap()
+                .into_iter()
+                .map(|chat| chat.id)
+                .collect();
+            chats.sort();
+            assert_eq!(chats, ["current", "dot", "legacy"]);
+            let mut notes: Vec<_> = memory_list_notes_inner(&db, workspace.into(), 100)
+                .unwrap()
+                .into_iter()
+                .map(|note| note.content)
+                .collect();
+            notes.sort();
+            assert_eq!(notes, chats);
+        }
+        assert_eq!(
+            list_conversations_inner(&db, &missing).unwrap()[0].id,
+            "missing"
+        );
+        assert_eq!(
+            list_conversations_inner(&db, other.to_str().unwrap()).unwrap()[0].id,
+            "other"
+        );
+        let messages = get_messages_inner(&db, "legacy").unwrap();
+        assert_eq!(messages[0].content, "retained prompt");
+        assert_eq!(messages[1].content, "retained output");
+        assert_eq!(
+            start_agent_run(&db, "resumed", "legacy", workspace, "Claude Code", "next")
+                .unwrap()
+                .as_deref(),
+            Some("retained-session")
+        );
+        let conn = db.conn.lock().unwrap();
+        let run_key: String = conn
+            .query_row(
+                "SELECT workspace FROM agent_runs WHERE run_id = 'legacy-run'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(run_key, workspace);
+        let recent: (String, i64, i64) = conn
+            .query_row(
+                "SELECT path, last_opened, (SELECT COUNT(*) FROM recent_workspaces)
+             FROM recent_workspaces WHERE path = ?1",
+                [workspace],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(recent, (workspace.into(), 10, 1));
     }
 
     #[test]

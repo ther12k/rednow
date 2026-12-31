@@ -2025,8 +2025,8 @@ mod tests {
     #[test]
     fn cancellation_unblocks_an_unanswered_approval() {
         let (_sender, receiver) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
+        let (_db, state) = run_fixture();
+        let worker_cancel = state.active_run.lock().unwrap().as_ref().unwrap().cancel.clone();
         let (finished_tx, finished_rx) = channel();
         let worker = thread::spawn(move || {
             let cancelled = matches!(
@@ -2036,7 +2036,8 @@ mod tests {
             finished_tx.send(cancelled).unwrap();
         });
         thread::sleep(std::time::Duration::from_millis(20));
-        cancel.store(true, Ordering::SeqCst);
+        assert!(request_cancellation(&state, Some("stale-run")).is_err());
+        request_cancellation(&state, Some("run-a")).unwrap();
         assert!(
             finished_rx
                 .recv_timeout(std::time::Duration::from_secs(2))

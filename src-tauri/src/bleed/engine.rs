@@ -437,7 +437,8 @@ mod tests {
     #[ignore = "requires the pinned local Bleed image and rootless Podman"]
     async fn real_container_round_trip() {
         let image = std::env::var("REDNOW_BLEED_IMAGE_ID").unwrap();
-        let (_, cancel) = watch::channel(false);
+        // A closed watch channel cancels the engine, even with a false value.
+        let (_cancel_sender, cancel) = watch::channel(false);
         let original = create(&image, &cancel).await.unwrap();
         let inspected = inspect(&image, &original, &cancel).await.unwrap();
         let changed = edit(&image, &original, Fill::parse("#E78536").unwrap(), &cancel)

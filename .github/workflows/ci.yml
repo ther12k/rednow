@@ -4,7 +4,8 @@ on:
   pull_request:
     branches: [development]
   push:
-    branches: [development]
+    # The draft branch also gets a run checked out at the exact pushed SHA.
+    branches: [development, sol/rednow-split-20261231]
 
 permissions:
   contents: read

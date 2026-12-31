@@ -64,6 +64,7 @@
   let runNotice = $state<string | null>(null);
   let approvalNotice = $state<string | null>(null);
   let hiddenApprovalId = $state<string | null>(null);
+  let stoppingRunId = $state<string | null>(null);
 
   const currentRun = $derived(
     activeRun && activeRun.workspace === workspacePath && activeRun.conversation_id === activeConversationId
@@ -469,14 +470,15 @@
     }
   }
 
-  async function cancelRun() {
-    const run = currentRun;
-    if (!run || run.status !== 'running' || run.cancel_requested) return;
+  async function cancelRun(run: AgentRunSnapshot) {
+    if (run.status !== 'running' || run.cancel_requested || stoppingRunId === run.run_id) return;
+    stoppingRunId = run.run_id;
     try {
       await api.cancelAgent(run.run_id);
     } catch (error) {
-      if (!disposed && currentRun?.run_id === run.run_id) runNotice = `Could not stop the run: ${error}`;
+      if (!disposed && activeRun?.run_id === run.run_id) runNotice = `Could not stop the run: ${error}`;
     } finally {
+      if (stoppingRunId === run.run_id) stoppingRunId = null;
       requestRefresh(true);
     }
   }
@@ -583,6 +585,13 @@
         An agent run is active in {activeRun.workspace === workspacePath ? 'another conversation' : 'another workspace'}.
         {#if activeRun.workspace === workspacePath && conversations.some((conversation) => conversation.id === activeRun?.conversation_id)}
           <button class="btn-reveal" onclick={() => activeRun && selectConversation(activeRun.conversation_id)}>Open running chat</button>
+        {/if}
+        {#if activeRun.status === 'running'}
+          {@const run = activeRun}
+          {@const stopping = run.cancel_requested || stoppingRunId === run.run_id}
+          <button class="btn-reveal" onclick={() => cancelRun(run)} disabled={stopping}>
+            {stopping ? 'Stopping…' : 'Stop run'}
+          </button>
         {/if}
       </div>
     {/if}
@@ -704,8 +713,10 @@
 
     <div class="actions">
       {#if currentRun?.status === 'running'}
-        <button class="btn-cancel" onclick={cancelRun} disabled={currentRun.cancel_requested}>
-          {currentRun.cancel_requested ? 'Stopping…' : '⏹ Stop'}
+        {@const run = currentRun}
+        {@const stopping = run.cancel_requested || stoppingRunId === run.run_id}
+        <button class="btn-cancel" onclick={() => cancelRun(run)} disabled={stopping}>
+          {stopping ? 'Stopping…' : '⏹ Stop'}
         </button>
       {:else}
         <button class="btn-send" onclick={submitPrompt} disabled={inputDisabled || !inputPrompt.trim()}>
