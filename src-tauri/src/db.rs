@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -26,6 +26,10 @@ pub struct DbMessage {
     pub sender: String,
     pub content: String,
     pub created_at: i64,
+    // Legacy messages have no associated run.
+    pub run_id: Option<String>,
+    pub run_status: Option<String>,
+    pub run_provider: Option<String>,
 }
 
 fn current_timestamp() -> i64 {
@@ -45,7 +49,19 @@ pub fn init_db() -> Result<DbState, String> {
 
     let conn = Connection::open(&db_path).map_err(|e| format!("Failed to open db: {}", e))?;
 
-    // Create tables
+    initialize_schema(&conn)?;
+
+    Ok(DbState {
+        conn: Mutex::new(conn),
+    })
+}
+
+// Additive migration: existing conversations and messages are left untouched.
+// Back up the database before upgrading and deploy the bundled UI and backend
+// together: an older UI still writes its own copies of run messages. On rollback,
+// keep the new table (older versions ignore it); recover from a backup rather
+// than dropping run records or assuming this migration is reversible.
+fn initialize_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS conversations (
@@ -64,6 +80,21 @@ pub fn init_db() -> Result<DbState, String> {
             content TEXT NOT NULL,
             created_at INTEGER NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS agent_runs (
+            run_id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            workspace TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            user_message_id TEXT NOT NULL UNIQUE,
+            agent_message_id TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS agent_runs_conversation_idx
+            ON agent_runs(conversation_id);
 
         CREATE TABLE IF NOT EXISTS recent_workspaces (
             path TEXT PRIMARY KEY,
@@ -101,11 +132,7 @@ pub fn init_db() -> Result<DbState, String> {
         );
         ",
     )
-    .map_err(|e| format!("Failed to initialize database tables: {}", e))?;
-
-    Ok(DbState {
-        conn: Mutex::new(conn),
-    })
+    .map_err(|e| format!("Failed to initialize database tables: {}", e))
 }
 
 #[tauri::command]
@@ -173,18 +200,139 @@ pub fn db_create_conversation(
     })
 }
 
+/// Create both messages and the run record atomically before a worker starts.
+/// The session lookup is part of the same transaction, so failure cannot start
+/// an unrecorded turn or silently discard the provider's resume state.
+pub(crate) fn start_agent_run(
+    db: &DbState,
+    run_id: &str,
+    conversation_id: &str,
+    workspace: &str,
+    provider: &str,
+    prompt: &str,
+) -> Result<Option<String>, String> {
+    let mut conn = db.conn.lock().map_err(|_| "Database lock unavailable")?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1 AND workspace = ?2)",
+            params![conversation_id, workspace],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Err("Conversation does not belong to the selected workspace".to_string());
+    }
+
+    let session = tx
+        .query_row(
+            "SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2",
+            params![conversation_id, provider],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let now = current_timestamp();
+    let user_message_id = format!("run-user-{run_id}");
+    let agent_message_id = format!("run-agent-{run_id}");
+    tx.execute(
+        "INSERT INTO agent_runs (run_id, conversation_id, workspace, provider, user_message_id,
+                                 agent_message_id, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?7)",
+        params![
+            run_id,
+            conversation_id,
+            workspace,
+            provider,
+            user_message_id,
+            agent_message_id,
+            now
+        ],
+    )
+    .map_err(|e| format!("Failed to start agent run: {e}"))?;
+    tx.execute(
+        "INSERT INTO messages (id, conversation_id, sender, content, created_at)
+         VALUES (?1, ?2, 'user', ?3, ?4), (?5, ?2, 'agent', '', ?4)",
+        params![
+            user_message_id,
+            conversation_id,
+            prompt,
+            now,
+            agent_message_id
+        ],
+    )
+    .map_err(|e| format!("Failed to save agent run messages: {e}"))?;
+    tx.execute(
+        "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+        params![now, conversation_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(session)
+}
+
+/// Save the full accumulated output, allowing a subsequent write to recover
+/// from a transient failure without losing any earlier chunks.
+pub(crate) fn update_agent_run(
+    db: &DbState,
+    run_id: &str,
+    conversation_id: &str,
+    message_id: &str,
+    content: &str,
+    status: &str,
+) -> Result<(), String> {
+    let mut conn = db.conn.lock().map_err(|_| "Database lock unavailable")?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let now = current_timestamp();
+    let updated = tx
+        .execute(
+            "UPDATE agent_runs SET status = ?1, updated_at = ?2
+             WHERE run_id = ?3 AND conversation_id = ?4 AND agent_message_id = ?5",
+            params![status, now, run_id, conversation_id, message_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated != 1 {
+        return Err("Agent run is no longer available".to_string());
+    }
+    let updated = tx
+        .execute(
+            "UPDATE messages SET content = ?1 WHERE id = ?2 AND conversation_id = ?3 AND sender = 'agent'",
+            params![content, message_id, conversation_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated != 1 {
+        return Err("Agent run message is no longer available".to_string());
+    }
+    if status != "running" {
+        tx.execute(
+            "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+            params![now, conversation_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn db_get_messages(
     state: tauri::State<DbState>,
     conversation_id: String,
 ) -> Result<Vec<DbMessage>, String> {
-    let conn = state.conn.lock().unwrap();
+    get_messages_inner(&state, &conversation_id)
+}
+
+fn get_messages_inner(state: &DbState, conversation_id: &str) -> Result<Vec<DbMessage>, String> {
+    let conn = state.conn.lock().map_err(|_| "Database lock unavailable")?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, conversation_id, sender, content, created_at
-             FROM messages
-             WHERE conversation_id = ?1
-             ORDER BY created_at ASC",
+            "SELECT m.id, m.conversation_id, m.sender, m.content, m.created_at,
+                    COALESCE(u.run_id, a.run_id), COALESCE(u.status, a.status),
+                    COALESCE(u.provider, a.provider)
+             FROM messages m
+             LEFT JOIN agent_runs u ON u.user_message_id = m.id AND u.conversation_id = m.conversation_id
+             LEFT JOIN agent_runs a ON a.agent_message_id = m.id AND a.conversation_id = m.conversation_id
+             WHERE m.conversation_id = ?1
+             ORDER BY m.created_at ASC, m.rowid ASC",
         )
         .map_err(|e| e.to_string())?;
 
@@ -196,15 +344,16 @@ pub fn db_get_messages(
                 sender: row.get(2)?,
                 content: row.get(3)?,
                 created_at: row.get(4)?,
+                run_id: row.get(5)?,
+                run_status: row.get(6)?,
+                run_provider: row.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;
 
     let mut list = Vec::new();
     for row in rows {
-        if let Ok(msg) = row {
-            list.push(msg);
-        }
+        list.push(row.map_err(|e| e.to_string())?);
     }
     Ok(list)
 }
@@ -239,22 +388,26 @@ pub fn db_save_message(
 #[tauri::command]
 pub fn db_delete_conversation(
     state: tauri::State<DbState>,
+    agent: tauri::State<crate::agent::AgentState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    let conn = state.conn.lock().unwrap();
-    conn.execute(
-        "DELETE FROM messages WHERE conversation_id = ?1",
-        params![conversation_id],
-    )
-    .map_err(|e| e.to_string())?;
-
-    conn.execute(
-        "DELETE FROM conversations WHERE id = ?1",
-        params![conversation_id],
-    )
-    .map_err(|e| e.to_string())?;
-
-    Ok(())
+    agent.with_deletable_conversation(&conversation_id, || {
+        let mut conn = state.conn.lock().map_err(|_| "Database lock unavailable")?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for table in ["messages", "agent_sessions", "agent_runs"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE conversation_id = ?1"),
+                params![conversation_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "DELETE FROM conversations WHERE id = ?1",
+            params![conversation_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    })
 }
 
 #[tauri::command]
@@ -551,27 +704,6 @@ pub fn memory_list_notes_inner(
         .map_err(|e| e.to_string())
 }
 
-pub fn db_get_agent_session_inner(
-    db: &DbState,
-    conversation_id: String,
-    provider: String,
-) -> Result<Option<String>, String> {
-    let conn = db.conn.lock().unwrap();
-    let mut stmt = conn
-        .prepare(
-            "SELECT session_id FROM agent_sessions WHERE conversation_id = ?1 AND provider = ?2",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query(params![conversation_id, provider])
-        .map_err(|e| e.to_string())?;
-    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        Ok(Some(row.get::<_, String>(0).map_err(|e| e.to_string())?))
-    } else {
-        Ok(None)
-    }
-}
-
 pub fn db_get_approval_policy_inner(
     db: &DbState,
     workspace: String,
@@ -606,6 +738,217 @@ pub fn db_set_approval_policy_inner(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_database() -> DbState {
+    let conn = Connection::open_in_memory().unwrap();
+    initialize_schema(&conn).unwrap();
+    DbState {
+        conn: Mutex::new(conn),
+    }
+}
+
+#[cfg(test)]
+mod agent_run_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    fn add_conversation(db: &DbState, id: &str, workspace: &str) {
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO conversations (id, workspace, title, provider, created_at, updated_at)
+             VALUES (?1, ?2, 'Chat', 'Claude Code', 1, 1)",
+                params![id, workspace],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn additive_migration_preserves_legacy_messages_and_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, title TEXT NOT NULL,
+                provider TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL,
+                content TEXT NOT NULL, created_at INTEGER NOT NULL);
+             INSERT INTO conversations VALUES ('old', '/old', 'Old', 'Claude Code', 1, 1);
+             INSERT INTO messages VALUES ('old-message', 'old', 'user', 'legacy', 1);",
+        ).unwrap();
+        initialize_schema(&conn).unwrap();
+        initialize_schema(&conn).unwrap();
+        let db = DbState {
+            conn: Mutex::new(conn),
+        };
+        let messages = get_messages_inner(&db, "old").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "legacy");
+        assert_eq!(messages[0].run_id, None);
+        assert_eq!(messages[0].run_status, None);
+        assert_eq!(messages[0].run_provider, None);
+    }
+
+    #[test]
+    fn reopening_database_preserves_interrupted_partial_output() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rednow-agent-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let path = scratch.0.join("test.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            initialize_schema(&conn).unwrap();
+            let db = DbState {
+                conn: Mutex::new(conn),
+            };
+            add_conversation(&db, "a", "/a");
+            start_agent_run(&db, "r", "a", "/a", "Rednow Assistant", "hi").unwrap();
+            update_agent_run(&db, "r", "a", "run-agent-r", "partial output", "running").unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        initialize_schema(&conn).unwrap();
+        let db = DbState {
+            conn: Mutex::new(conn),
+        };
+        let messages = get_messages_inner(&db, "a").unwrap();
+        assert_eq!(messages[1].content, "partial output");
+        // A second process might still own the worker, so startup does not
+        // rewrite this to "interrupted" without an interprocess ownership lock.
+        assert_eq!(messages[1].run_status.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn start_is_atomic_scoped_and_resumes_only_the_matching_provider() {
+        let db = test_database();
+        add_conversation(&db, "a", "/a");
+        add_conversation(&db, "b", "/b");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO agent_sessions VALUES ('a', 'Claude Code', 'saved-session', 1)",
+                [],
+            )
+            .unwrap();
+
+        assert!(start_agent_run(&db, "wrong", "a", "/b", "Claude Code", "hello").is_err());
+        assert!(get_messages_inner(&db, "a").unwrap().is_empty());
+        assert_eq!(
+            start_agent_run(&db, "run-1", "a", "/a", "Claude Code", "hello")
+                .unwrap()
+                .as_deref(),
+            Some("saved-session")
+        );
+        assert_eq!(
+            start_agent_run(&db, "run-2", "b", "/b", "Rednow Assistant", "other").unwrap(),
+            None
+        );
+        assert!(start_agent_run(&db, "run-1", "b", "/b", "Claude Code", "duplicate").is_err());
+        let messages = get_messages_inner(&db, "a").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            (&*messages[0].sender, &*messages[0].content),
+            ("user", "hello")
+        );
+        assert_eq!((&*messages[1].sender, &*messages[1].content), ("agent", ""));
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.run_id.as_deref() == Some("run-1"))
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.run_status.as_deref() == Some("running"))
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.run_provider.as_deref() == Some("Claude Code"))
+        );
+        assert_eq!(get_messages_inner(&db, "b").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn updates_are_bound_to_run_and_conversation_and_commit_together() {
+        let db = test_database();
+        add_conversation(&db, "a", "/a");
+        add_conversation(&db, "b", "/b");
+        start_agent_run(&db, "r", "a", "/a", "Rednow Assistant", "hi").unwrap();
+        assert!(update_agent_run(&db, "r", "b", "run-agent-r", "wrong", "completed").is_err());
+        update_agent_run(&db, "r", "a", "run-agent-r", "partial", "running").unwrap();
+        let before = get_messages_inner(&db, "a").unwrap();
+        assert_eq!(before[1].content, "partial");
+        assert_eq!(before[1].run_status.as_deref(), Some("running"));
+        update_agent_run(&db, "r", "a", "run-agent-r", "partial output", "cancelled").unwrap();
+        let after = get_messages_inner(&db, "a").unwrap();
+        assert_eq!(after[1].content, "partial output");
+        assert_eq!(after[1].run_status.as_deref(), Some("cancelled"));
+        assert!(get_messages_inner(&db, "b").unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_message_rolls_back_terminal_status() {
+        let db = test_database();
+        add_conversation(&db, "a", "/a");
+        start_agent_run(&db, "r", "a", "/a", "Rednow Assistant", "hi").unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM messages WHERE id = 'run-agent-r'", [])
+            .unwrap();
+        assert!(update_agent_run(&db, "r", "a", "run-agent-r", "lost", "failed").is_err());
+        let conn = db.conn.lock().unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM agent_runs WHERE run_id = 'r'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+    }
+
+    #[test]
+    fn concurrent_duplicate_run_ids_never_replace_an_existing_turn() {
+        let db = Arc::new(test_database());
+        add_conversation(&db, "a", "/a");
+        let barrier = Arc::new(Barrier::new(4));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    start_agent_run(&db, "same", "a", "/a", "Rednow Assistant", "once").is_ok()
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|success| *success)
+                .count(),
+            1
+        );
+        assert_eq!(get_messages_inner(&db, "a").unwrap().len(), 2);
+    }
 }
 
 #[cfg(test)]

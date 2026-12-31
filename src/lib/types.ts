@@ -124,6 +124,25 @@ export interface AgentApprovalRequest {
   kind: string;
 }
 
+export interface AgentRunSnapshot {
+  run_id: string;
+  conversation_id: string;
+  workspace: string;
+  provider: string;
+  agent_message_id: string;
+  content: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  cancel_requested: boolean;
+  persistence_error: boolean;
+  plan_steps: { id: string; label: string; state: string }[];
+  pending_approval: AgentApprovalRequest | null;
+}
+
+export interface AgentRuntimeSnapshot {
+  active: AgentRunSnapshot | null;
+  unsaved: AgentRunSnapshot[];
+}
+
 export interface AgentMessage {
   id: string;
   sender: 'user' | 'agent' | 'system';
@@ -147,6 +166,9 @@ export interface DbMessage {
   sender: string;
   content: string;
   created_at: number;
+  run_id: string | null;
+  run_status: string | null;
+  run_provider: string | null;
 }
 
 // Workspace memory notes (injected into agent runs)

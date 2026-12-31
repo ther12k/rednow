@@ -86,6 +86,7 @@ pub fn run() {
             agent::detect_agent_providers,
             agent::list_agent_models,
             agent::agent_run_prompt,
+            agent::agent_get_runtime_state,
             agent::agent_cancel,
             agent::agent_respond_approval,
             // Craft Anything RE engine commands

@@ -20,6 +20,7 @@ import type {
   AgentProviderInfo,
   AgentModelInfo,
   AgentApprovalRequest,
+  AgentRuntimeSnapshot,
   CraftInfo,
   CraftLogEvent,
   CraftStatusEvent,
@@ -200,8 +201,11 @@ export const api = {
   ): Promise<void> =>
     invoke('agent_run_prompt', { runId, conversationId, workspace, prompt, provider, model }),
 
-  cancelAgent: (): Promise<void> =>
-    invoke('agent_cancel'),
+  getAgentRuntimeState: (): Promise<AgentRuntimeSnapshot> =>
+    invoke('agent_get_runtime_state'),
+
+  cancelAgent: (runId?: string): Promise<void> =>
+    invoke('agent_cancel', { runId }),
 
   respondApproval: (
     requestId: string,
@@ -211,10 +215,10 @@ export const api = {
     invoke('agent_respond_approval', { requestId, allowed, remember }),
 
   onAgentStream: (
-    callback: (payload: { run_id: string; chunk: string; is_done: boolean }) => void
+    callback: (payload: { run_id: string; conversation_id: string; chunk: string; is_done: boolean }) => void
   ): Promise<UnlistenFn> =>
     listen('agent:stream', (event) =>
-      callback(event.payload as { run_id: string; chunk: string; is_done: boolean })
+      callback(event.payload as { run_id: string; conversation_id: string; chunk: string; is_done: boolean })
     ),
 
   onAgentPlan: (
